@@ -23,6 +23,10 @@ $ErrorActionPreference = 'Stop'
 $collect = {
     param([int]$SoftwareLimit, [int]$RecentUpdateDays)
 
+    # Every part is best-effort and catches its own errors (-ErrorAction Stop where it matters). Any other
+    # error must not reach Invoke-Command -ErrorAction Stop, which would fail the whole collection for it.
+    $ErrorActionPreference = 'SilentlyContinue'
+
     function ConvertTo-PlainDate {
         param($Value)
         if (-not $Value) { return $null }
@@ -118,7 +122,8 @@ $collect = {
     }
     catch { $avProducts = @() }
 
-    # Firewall: the three profiles, from the NetSecurity module when present, else netsh.
+    # Firewall: the three profiles, from the NetSecurity module when present, else the firewall's COM
+    # object (the state in force, group policy included), not netsh, whose text depends on the language.
     $firewall = @()
     try {
         foreach ($fp in @(Get-NetFirewallProfile -ErrorAction Stop)) {
@@ -127,9 +132,9 @@ $collect = {
     }
     catch {
         try {
-            foreach ($line in @(netsh advfirewall show allprofiles state)) {
-                if ($line -match '^(\w+) Profile Settings') { $prof = $Matches[1] }
-                elseif ($line -match '^State\s+(ON|OFF)') { $firewall += [pscustomobject]@{ Profile = $prof; Enabled = ($Matches[1] -eq 'ON') } }
+            $policy = New-Object -ComObject HNetCfg.FwPolicy2 -ErrorAction Stop
+            foreach ($fp in @(@{ Name = 'Domain'; Type = 1 }, @{ Name = 'Private'; Type = 2 }, @{ Name = 'Public'; Type = 4 })) {
+                $firewall += [pscustomobject]@{ Profile = $fp.Name; Enabled = [bool]$policy.FirewallEnabled($fp.Type) }
             }
         }
         catch { $firewall = @() }
@@ -144,18 +149,23 @@ $collect = {
     }
     catch { $logons = @() }
 
-    # Local administrators.
+    # Local administrators, by the group's well-known SID: its name depends on the language of Windows
+    # (Administrateurs, Administratoren...). Get-LocalGroupMember fails on a member whose account no longer
+    # resolves (and is missing before Windows Server 2016), so the group is then read through ADSI.
     $admins = @()
+    $adminsSid = 'S-1-5-32-544'
     try {
-        $admins = @(Get-LocalGroupMember -Group 'Administrators' -ErrorAction Stop | ForEach-Object { "$($_.Name)" })
+        $admins = @(Get-LocalGroupMember -SID $adminsSid -ErrorAction Stop | ForEach-Object { "$($_.Name)" })
     }
     catch {
         try {
-            $raw = @(net localgroup administrators)
-            $start = [array]::IndexOf($raw, ($raw | Where-Object { $_ -match '^-{3,}' } | Select-Object -First 1))
-            if ($start -ge 0) {
-                $admins = @($raw[($start + 1)..($raw.Count - 1)] | Where-Object { $_ -and $_ -notmatch 'command completed' })
-            }
+            $groupName = ((New-Object System.Security.Principal.SecurityIdentifier($adminsSid)).Translate([System.Security.Principal.NTAccount]).Value -split '\\')[-1]
+            $group = [ADSI]"WinNT://$env:COMPUTERNAME/$groupName,group"
+            $admins = @($group.psbase.Invoke('Members') | ForEach-Object {
+                    # WinNT://DOMAIN/name, WinNT://WORKGROUP/COMPUTER/name, or WinNT://<SID> for an orphaned account.
+                    $path = "$($_.GetType().InvokeMember('ADsPath', 'GetProperty', $null, $_, $null))" -replace '^WinNT://', ''
+                    @($path -split '/' | Select-Object -Last 2) -join '\'
+                })
         }
         catch { $admins = @() }
     }
@@ -233,7 +243,11 @@ try {
     }
 }
 catch {
-    throw "The Windows computer $Server could not be read over PowerShell remoting (WinRM): $($_.Exception.Message). The host must have remoting enabled (Enable-PSRemoting), and an IP or a non-domain host must be in this computer's TrustedHosts with a login given."
+    # Only a failed connection gets the remoting advice; an error from the collection itself is shown as it is.
+    if ($_.Exception -is [System.Management.Automation.Remoting.PSRemotingTransportException]) {
+        throw "The Windows computer $Server could not be read over PowerShell remoting (WinRM): $($_.Exception.Message). The host must have remoting enabled (Enable-PSRemoting), and an IP or a non-domain host must be in this computer's TrustedHosts with a login given."
+    }
+    throw "The Windows computer $Server was reached, but reading its system failed: $($_.Exception.Message)"
 }
 Write-Progress -Activity "Windows system: $Server" -Completed
 
