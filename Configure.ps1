@@ -128,9 +128,11 @@ function Read-SqlMaintenancePlans {
         [pscredential]$Credential
     )
 
-    $scriptPath = Join-Path $PSScriptRoot 'sqlmaintenance.ps1'
-    Write-Host "Reading the maintenance plans of $Server..." -ForegroundColor DarkGray
+    $scriptPath = Join-Path $PSScriptRoot $MoseModules['SqlMaint'].Script
     try {
+        # The module is only downloaded when the configuration is saved, so the first time it is not here yet.
+        Install-MoseModuleScript -Module 'SqlMaint'
+        Write-Host "Reading the maintenance plans of $Server..." -ForegroundColor DarkGray
         $listParameters = @{ Server = $Server; ListPlans = $true }
         if ($Credential) {
             $listParameters.Credential = $Credential

@@ -538,6 +538,37 @@ function Save-MoseModuleList {
     }
 }
 
+# Downloads the scripts of one module now, when Configure.ps1 must run one before the configuration
+# is saved (SQL Server lists its maintenance plans); Save-MoseModuleList only downloads them on S.
+# They are added to the module list, which the next save or report writes again from the servers.
+function Install-MoseModuleScript {
+    param(
+        [Parameter(Mandatory)] [string]$Module
+    )
+
+    $scripts = @($MoseModules[$Module].Script, $MoseModules[$Module]['Uses'] | Where-Object { $_ })
+    $missing = @($scripts | Where-Object { -not (Test-Path -LiteralPath (Join-Path $PSScriptRoot $_) -PathType Leaf) })
+    if ($missing.Count -eq 0) {
+        return
+    }
+
+    $listed = @()
+    if (Test-Path -LiteralPath $MoseModuleListPath) {
+        # Inner parentheses: Windows PowerShell returns a JSON array as one object.
+        $listed = @((Get-Content -LiteralPath $MoseModuleListPath -Raw | ConvertFrom-Json))
+    }
+    $list = @(@($listed) + $scripts | Where-Object { $_ } | Sort-Object -Unique)
+    ConvertTo-Json -InputObject $list | Set-Content -LiteralPath $MoseModuleListPath -Encoding utf8
+
+    Write-Host "Downloading the module: $($missing -join ', ')" -ForegroundColor DarkGray
+    & (Join-Path $PSScriptRoot 'Start.ps1') -UpdateOnly -Quiet | Out-Null
+
+    $stillMissing = @($missing | Where-Object { -not (Test-Path -LiteralPath (Join-Path $PSScriptRoot $_) -PathType Leaf) })
+    if ($stillMissing.Count -gt 0) {
+        throw "$($stillMissing -join ', ') could not be downloaded from GitHub (see the warning above). Run .\Start.ps1 -UpdateOnly, then configure again."
+    }
+}
+
 # Runs the module of one server and returns its Markdown. Report.ps1 runs it in a process of its
 # own, with the server's login ($Credential) read from the vault; Commvault reads the vault itself.
 function Invoke-MoseModule {
