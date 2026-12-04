@@ -22,8 +22,10 @@ Keep it that way: never commit a client name, IP address, host name or user name
 | `Report.ps1` | Runs every configured module and writes `<Client>_Report_<yyyy-MM-dd>.md`, with the client's report layout. Starts `Configure.ps1` when nothing is configured yet. |
 | `Manager.ps1` | Script Manager window: configure the client, turn reports on/off and run them. |
 | `Update-FromGitHub.ps1` | Manual updater (whole project, or the latest release). |
-| `updater.config.json` | Repository, files every computer updates (`Files`), module scripts updated only where the client uses them (`Modules`), the Keeper scripts, downloaded only with `-Keeper` or once present (`Keeper`), and reports shown in the Script Manager (`Scripts`). |
+| `updater.config.json` | Repository, files every computer updates (`Files`), module scripts updated only where the client uses them (`Modules`), the Keeper scripts, downloaded only with `-Keeper` or once present (`Keeper`), the [Claude skills](#claude-skills), downloaded only with `-Skills` or once `Install-Skills.ps1` is present (`Skills`), and reports shown in the Script Manager (`Scripts`). |
 | `Keeper.ps1` | Imports or exports Keeper entries over its API, independent of the report: `.\Start.ps1 -Keeper` asks its questions in the console, `.\Start.ps1 -Keeper -Gui` or **Keeper import/export** in the Script Manager opens a window with the same steps as fields and buttons (connect, export, pick the CSV and the IDs, preview the changes, write them). Export: lists the Keeper Connection Managers used on this computer to pick one, or asks for a new one's address and data source (kept in `keeper.local.json`), then asks for the `Guacamole-Token` of a session signed in in the browser (F12, Network; never saved) and writes its RDP connections with their drive settings (drive redirection, upload and download) to `KCM-RDP-Drive-Report_<yyyy-MM-dd_HHmmss>.csv` and opens it. Import: lists the CSVs laid out like the export next to the scripts, in the folder above and in the current folder, newest first, to pick one by number (or give its path), then writes it to the connections of its `ID` column, all of them or only the IDs given at its question or with `-Id` (`44`, or `40-50,60`). The ID says which connection a row is; every other column is written to it: `Name` renames it, `ParentID` moves it to that folder, the others are its settings (an empty `Name`, `ParentID` or `Hostname` is left as it is). The export writes every setting of the connections: `Name`, `ID`, `ParentID`, `Hostname` and the drive columns first, then the secrets (`password`, `private-key`...) as their vault token (`${KEEPER_SERVER_PASSWORD}`...), or `(stored here, not from the vault)` for a secret stored in Keeper itself, a misconfiguration it also warns about, never the secret itself; then every other parameter under Keeper's own name (`port`, `security`...), then the attributes (`attr:max-connections`...). The import writes the columns named that way too, with Excel's `TRUE` as `true`; a column named otherwise (`Notes`...) or holding a secret is ignored. It shows the changes, then writes all of them, or the first connection only to check it in Keeper, after a backup of the connections in `KCM-RDP-Backup_<yyyy-MM-dd_HHmmss>.json`, and reads each one again to check it. |
+| `Install-Skills.ps1` | Installs the [Claude skills](#claude-skills) of `skills\` in this Windows user's Claude folder (`$HOME\.claude\skills`), run by `.\Start.ps1 -Skills`; `-Collect` copies them back from there into `skills\` to commit a change. |
+| `skills\` | The Claude skills, one folder per skill, e.g. `skills\health-check-summary` (the executive summary of a health check). [How to deploy them](skills/README.md). Not copied to the client computers. |
 | `helper.ps1` | SecretStore helpers, the client configuration and the list of modules. |
 | `latest-versions.json` | The latest ESXi, StorMagic, DSM and Windows Server versions, for the [Physical System](#inventory-tables) check marks when they can't be read online. |
 | `iloreport.ps1`, `IDRAC.ps1`, `BMCreport.ps1` | Modules: HPE iLO, Dell iDRAC, Lenovo BMC. |
@@ -172,6 +174,7 @@ cd $HOME\Mose
 .\Start.ps1 -MultiClientMode  # update, then pick a client vault and run its report (several clients here)
 .\Start.ps1 -Keeper      # update, then import or export Keeper entries over its API (not the report)
 .\Start.ps1 -Keeper -Gui # the same in a window, also opened by Keeper import/export in the Script Manager
+.\Start.ps1 -Skills      # update, then install or update the Claude skills (not the report)
 .\Start.ps1 -Gui         # update, then open the Script Manager
 .\Manager.ps1            # open the Script Manager without updating
 .\Start.ps1 -UpdateOnly  # update only
@@ -303,6 +306,28 @@ Commvault Cloud deletes a token chain that is not renewed for 14 days. On a comp
 ```
 
 It renews every Commvault Cloud token saved in the vault.
+
+## Claude skills
+
+`skills\` keeps the Claude skills used with the reports, so every technician's computer has the same version: `health-check-summary` writes the executive summary of a health check from today's report and the previous one. Install them on a computer, as the Windows user that uses Claude:
+
+```powershell
+cd $HOME\Mose
+.\Start.ps1 -Skills
+```
+
+It downloads `Install-Skills.ps1` and `skills\` the first time, then copies each skill to `$HOME\.claude\skills\<skill>`. From then on, every run of Start.ps1 keeps them up to date and installs a newer version as soon as it downloads one. A skill changed on the computer is not lost: its copy goes to `$HOME\.claude\skills-backup\<skill>_<date>` before it is replaced. Claude reads the skills when a new session starts. The client computers never get them: only `-Skills` downloads them.
+
+To change a skill, change it in Claude (or in `$HOME\.claude\skills`), then in the developer's clone copy it back and commit it:
+
+```powershell
+.\Install-Skills.ps1 -Collect
+git add skills
+git commit -m "health-check-summary: <what changed>"
+git push
+```
+
+A new file in a skill, or a new skill, must also be added to `Skills` in `updater.config.json`; `Install-Skills.ps1` warns about a file that isn't listed. Like the rest of the repository, a skill holds no client data: no client, server or user names in its examples. Details in [skills/README.md](skills/README.md).
 
 ## Add a module
 

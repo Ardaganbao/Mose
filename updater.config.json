@@ -32,6 +32,13 @@
     "Keeper": [
         "Keeper.ps1"
     ],
+    "Skills": [
+        "Install-Skills.ps1",
+        "skills/health-check-summary/SKILL.md",
+        "skills/health-check-summary/assets/summary-template.md",
+        "skills/health-check-summary/references/action-followup.md",
+        "skills/health-check-summary/references/health-rules.md"
+    ],
     "Scripts": [
         "Report.ps1"
     ]
