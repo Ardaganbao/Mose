@@ -72,6 +72,12 @@ param(
     [Parameter()]
     [switch]$Keeper,
 
+    # Install or update the Claude skills of the repository (skills\, Install-Skills.ps1) in this Windows
+    # user's Claude folder after updating, instead of the report. They are downloaded the first time, then
+    # kept up to date and installed again by every run that downloads a newer version.
+    [Parameter()]
+    [switch]$Skills,
+
     # Set internally when the script restarts after all updates were downloaded.
     [Parameter(DontShow)]
     [switch]$UpdatesApplied,
@@ -86,8 +92,8 @@ param(
 )
 
 # Before the update, so that nothing runs for a mistake.
-if ($MultiClientMode -and ($Gui -or $Keeper -or $UpdateOnly)) {
-    $with = @('Gui', 'Keeper', 'UpdateOnly' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" }) -join ', '
+if ($MultiClientMode -and ($Gui -or $Keeper -or $Skills -or $UpdateOnly)) {
+    $with = @('Gui', 'Keeper', 'Skills', 'UpdateOnly' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" }) -join ', '
     throw "-MultiClientMode goes with the report (alone, or with -DryRun, -DebugLog, -Only or -Choose) and with -Configure, not with $with."
 }
 
@@ -336,6 +342,7 @@ elseif (-not $Quiet) {
     Write-Host "                           then its report; with -Configure, its configuration" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -Keeper      Import or export Keeper entries over its API" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -Keeper -Gui The same in a window" -ForegroundColor DarkGray
+    Write-Host "  .\Start.ps1 -Skills      Install or update the Claude skills (health-check summary)" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -Gui         Open the Script Manager to turn reports on/off and run them" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -UpdateOnly  Update without running anything" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -SkipUpdate  Run without checking GitHub" -ForegroundColor DarkGray
@@ -497,6 +504,7 @@ function Update-RepoFile {
 
 if (-not $UpdatesApplied -and ($FirstRun -or -not $SkipUpdate)) {
     $restart = $false
+    $skillsChanged = @()
 
     try {
         # Ask GitHub for the latest commit and the hash of every file in it,
@@ -535,7 +543,14 @@ if (-not $UpdatesApplied -and ($FirstRun -or -not $SkipUpdate)) {
         if ($config.PSObject.Properties['Keeper']) {
             $files += @($config.Keeper | Where-Object { $Keeper -or (Test-Path -LiteralPath (Join-Path $PSScriptRoot $_) -PathType Leaf) })
         }
+        # The Claude skills only where they are used: with -Skills, and once Install-Skills.ps1 is here,
+        # all of them, so a file added to a skill later reaches this computer too.
+        if ($config.PSObject.Properties['Skills'] -and
+            ($Skills -or (Test-Path -LiteralPath (Join-Path $PSScriptRoot "Install-Skills.ps1") -PathType Leaf))) {
+            $files += @($config.Skills)
+        }
         $changed = @($files | Where-Object { Update-RepoFile -Name $_ })
+        $skillsChanged = @($changed | Where-Object { $config.PSObject.Properties['Skills'] -and @($config.Skills) -contains $_ })
 
         if ($GitClone) {
             Write-Host "This folder is a git clone: its files are not replaced by GitHub's (git pull or Sync updates them)$(if ($changed.Count -gt 0) { "; downloaded the missing $($changed -join ', ')" })." -ForegroundColor Yellow
@@ -579,6 +594,18 @@ if (-not $UpdatesApplied -and ($FirstRun -or -not $SkipUpdate)) {
         }
     }
 
+    # A newer version of the Claude skills was downloaded: install it now, so this computer's skills
+    # stay the same as GitHub's (Install-Skills.ps1 keeps a copy of the ones it replaces).
+    if ($skillsChanged.Count -gt 0 -and -not $Skills) {
+        try {
+            & (Join-Path $PSScriptRoot "Install-Skills.ps1")
+        }
+        catch {
+            Write-Warning "The Claude skills were downloaded but not installed: $($_.Exception.Message). Install them with: .\Start.ps1 -Skills"
+        }
+        Write-Host ""
+    }
+
     # 2. If this script changed, restart so the new version runs the scripts.
     #    The other scripts are read from disk when they run, so they need no restart.
     if ($restart) {
@@ -600,6 +627,11 @@ if ($Configure) {
 if ($Keeper) {
     # -Gui: its window instead of its questions.
     & (Join-Path $PSScriptRoot "Keeper.ps1") -Gui:$Gui
+    return
+}
+
+if ($Skills) {
+    & (Join-Path $PSScriptRoot "Install-Skills.ps1")
     return
 }
 
