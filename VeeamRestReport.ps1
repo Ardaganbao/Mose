@@ -41,44 +41,76 @@ if ([int][Net.ServicePointManager]::SecurityProtocol -ne 0) {
 }
 
 # Compiled, because .NET may check certificates on a thread where no script can run. Remembers the
-# certificate it saw, so that an untrusted one can be shown with its thumbprint.
-if (-not ('VeeamApiCertificateValidationV1' -as [type])) {
-    Add-Type -TypeDefinition @"
-        using System;
-        using System.Net;
-        using System.Net.Security;
-        using System.Security.Cryptography.X509Certificates;
-        public static class VeeamApiCertificateValidationV1 {
-            public static string ExpectedHost { get; set; }
-            public static string ExpectedThumbprint { get; set; }
-            public static bool AcceptAnyCertificate { get; set; }
-            public static string LastThumbprint { get; set; }
-            public static string LastSubject { get; set; }
-            public static string LastErrors { get; set; }
-            public static bool Validate(object sender, X509Certificate certificate, X509Chain chain, SslPolicyErrors errors) {
-                var cert = certificate as X509Certificate2 ?? new X509Certificate2(certificate);
-                LastThumbprint = cert.GetCertHashString();
-                LastSubject = cert.Subject;
-                LastErrors = errors.ToString();
-                if (errors == SslPolicyErrors.None) {
-                    return true;
-                }
-                var request = sender as HttpWebRequest;
-                if (request == null || !String.Equals(request.RequestUri.Host, ExpectedHost, StringComparison.OrdinalIgnoreCase)) {
-                    return false;
-                }
-                if (!String.IsNullOrEmpty(ExpectedThumbprint)) {
-                    return String.Equals(LastThumbprint, ExpectedThumbprint, StringComparison.OrdinalIgnoreCase);
-                }
-                return AcceptAnyCertificate;
-            }
+# certificate it saw, so that an untrusted one can be shown with its thumbprint. Windows PowerShell
+# checks through ServicePointManager (Validate). PowerShell 7's Invoke-RestMethod ignores that
+# callback, so there the calls go through an HttpClient of this script that runs the same check on
+# each connection (VeeamApiHttpClientV2, see Invoke-VeeamRequest), where Windows PowerShell has no
+# System.Net.Http to compile it with.
+$certificateCheckSource = @"
+    using System;
+    using System.Net;
+    using System.Net.Security;
+    using System.Security.Cryptography.X509Certificates;
+    public static class VeeamApiCertificateValidationV2 {
+        public static string ExpectedHost { get; set; }
+        public static string ExpectedThumbprint { get; set; }
+        public static bool AcceptAnyCertificate { get; set; }
+        public static string LastThumbprint { get; set; }
+        public static string LastSubject { get; set; }
+        public static string LastErrors { get; set; }
+        public static bool LastAccepted { get; set; }
+        public static bool Validate(object sender, X509Certificate certificate, X509Chain chain, SslPolicyErrors errors) {
+            var request = sender as HttpWebRequest;
+            return Check(request == null ? null : request.RequestUri.Host, certificate, errors);
         }
-"@ -ErrorAction Stop
+        // Only the Veeam server gets the exceptions: its trusted thumbprint, or any certificate.
+        public static bool Check(string host, X509Certificate certificate, SslPolicyErrors errors) {
+            var cert = certificate as X509Certificate2 ?? new X509Certificate2(certificate);
+            LastThumbprint = cert.GetCertHashString();
+            LastSubject = cert.Subject;
+            LastErrors = errors.ToString();
+            bool accepted;
+            if (errors == SslPolicyErrors.None) {
+                accepted = true;
+            }
+            else if (host == null || !String.Equals(host, ExpectedHost, StringComparison.OrdinalIgnoreCase)) {
+                accepted = false;
+            }
+            else if (!String.IsNullOrEmpty(ExpectedThumbprint)) {
+                accepted = String.Equals(LastThumbprint, ExpectedThumbprint, StringComparison.OrdinalIgnoreCase);
+            }
+            else {
+                accepted = AcceptAnyCertificate;
+            }
+            LastAccepted = accepted;
+            return accepted;
+        }
+    }
+"@
+if ($PSVersionTable.PSEdition -eq 'Core') {
+    $certificateCheckSource += @"
+    public static class VeeamApiHttpClientV2 {
+        public static System.Net.Http.HttpClient Create() {
+            var handler = new System.Net.Http.HttpClientHandler();
+            handler.ServerCertificateCustomValidationCallback = (request, certificate, chain, errors) =>
+                VeeamApiCertificateValidationV2.Check(request.RequestUri.Host, certificate, errors);
+            var client = new System.Net.Http.HttpClient(handler);
+            // Each call has its own time limit (Invoke-VeeamRequest).
+            client.Timeout = System.Threading.Timeout.InfiniteTimeSpan;
+            return client;
+        }
+    }
+"@
 }
-[VeeamApiCertificateValidationV1]::ExpectedHost = $Server
-[VeeamApiCertificateValidationV1]::ExpectedThumbprint = ($CertificateThumbprint -replace '[\s:]', '')
-[VeeamApiCertificateValidationV1]::AcceptAnyCertificate = [bool]$AcceptAnyCertificate
-[VeeamApiCertificateValidationV1]::LastThumbprint = $null
+if (-not ('VeeamApiCertificateValidationV2' -as [type])) {
+    Add-Type -TypeDefinition $certificateCheckSource -ErrorAction Stop
+}
+[VeeamApiCertificateValidationV2]::ExpectedHost = $Server
+[VeeamApiCertificateValidationV2]::ExpectedThumbprint = ($CertificateThumbprint -replace '[\s:]', '')
+[VeeamApiCertificateValidationV2]::AcceptAnyCertificate = [bool]$AcceptAnyCertificate
+[VeeamApiCertificateValidationV2]::LastThumbprint = $null
+[VeeamApiCertificateValidationV2]::LastAccepted = $false
+$script:HttpClient = $null
 
 function Write-VeeamReportProgress {
     param(
@@ -131,15 +163,37 @@ function Write-ApiDump {
     }
 }
 
+# The HTTP status of a failed call; $null when the server did not answer at all (network, certificate).
 function Get-HttpStatusCode {
     param(
         [System.Exception]$Exception
     )
 
+    # Set by Invoke-VeeamRequest in PowerShell 7.
+    if ($null -ne $Exception.Data['HttpStatus']) {
+        return [int]$Exception.Data['HttpStatus']
+    }
     if ($Exception -is [System.Net.WebException] -and $Exception.Response) {
         return [int]$Exception.Response.StatusCode
     }
     return $null
+}
+
+# The body of a failed call's answer (Veeam's error message).
+function Get-HttpErrorText {
+    param(
+        [System.Management.Automation.ErrorRecord]$ErrorRecord
+    )
+
+    if ($ErrorRecord.ErrorDetails -and $ErrorRecord.ErrorDetails.Message) {
+        return "$($ErrorRecord.ErrorDetails.Message)"
+    }
+    return "$($ErrorRecord.Exception.Data['HttpBody'])"
+}
+
+# True when the last call failed on the certificate of the server: seen, and not trusted.
+function Test-UntrustedCertificate {
+    return [VeeamApiCertificateValidationV2]::LastThumbprint -and -not [VeeamApiCertificateValidationV2]::LastAccepted
 }
 
 # An error for Report.ps1: a certificate this computer does not trust, with its thumbprint, or a
@@ -153,10 +207,9 @@ function New-VeeamApiException {
 
     $exception = [System.Exception]::new($Message, $InnerException)
     $exception.Data['LoginRefused'] = [bool]$LoginRefused
-    if ($InnerException -is [System.Net.WebException] -and -not $InnerException.Response -and
-        [VeeamApiCertificateValidationV1]::LastThumbprint -and [VeeamApiCertificateValidationV1]::LastErrors -ne 'None') {
-        $exception.Data['UntrustedCertificate'] = [VeeamApiCertificateValidationV1]::LastThumbprint
-        $exception.Data['CertificateSubject'] = [VeeamApiCertificateValidationV1]::LastSubject
+    if ($InnerException -and $null -eq (Get-HttpStatusCode $InnerException) -and (Test-UntrustedCertificate)) {
+        $exception.Data['UntrustedCertificate'] = [VeeamApiCertificateValidationV2]::LastThumbprint
+        $exception.Data['CertificateSubject'] = [VeeamApiCertificateValidationV2]::LastSubject
     }
     return $exception
 }
@@ -167,15 +220,90 @@ function Get-NoAnswerText {
         [System.Exception]$Exception
     )
 
-    $thumbprint = [VeeamApiCertificateValidationV1]::LastThumbprint
-    if ($thumbprint -and [VeeamApiCertificateValidationV1]::LastErrors -ne 'None') {
-        return "This computer does not trust the certificate of $Server ($([VeeamApiCertificateValidationV1]::LastErrors), $([VeeamApiCertificateValidationV1]::LastSubject), SHA-1 thumbprint $thumbprint). Check this thumbprint on the Veeam server, then trust it for this server (the report offers it), or install the certificate as trusted on this computer."
+    $thumbprint = [VeeamApiCertificateValidationV2]::LastThumbprint
+    if (Test-UntrustedCertificate) {
+        return "This computer does not trust the certificate of $Server ($([VeeamApiCertificateValidationV2]::LastErrors), $([VeeamApiCertificateValidationV2]::LastSubject), SHA-1 thumbprint $thumbprint). Check this thumbprint on the Veeam server, then trust it for this server (the report offers it), or install the certificate as trusted on this computer."
     }
     $cause = $Exception.Message
     for ($inner = $Exception.InnerException; $inner; $inner = $inner.InnerException) {
         $cause += " ($($inner.Message.Trim()))"
     }
     return "The Veeam REST API at $apiBase did not answer: $cause. It needs Veeam Backup & Replication 11 or later, its REST API service running, and port $Port open from this computer."
+}
+
+# One call to the REST API, its JSON answer as objects. Windows PowerShell: Invoke-RestMethod, checked
+# by the ServicePointManager callback. PowerShell 7 ignores that callback, so there an HttpClient that
+# runs the same check on each connection: a trusted thumbprint or -AcceptAnyCertificate work in both.
+# An HTTP error carries its status and answer in the exception's Data (HttpStatus, HttpBody).
+function Invoke-VeeamRequest {
+    param(
+        [string]$Method,
+        [string]$Uri,
+        [hashtable]$Headers,
+        # Sent as application/x-www-form-urlencoded.
+        [hashtable]$Form,
+        [int]$TimeoutSec
+    )
+
+    if ($PSVersionTable.PSEdition -ne 'Core') {
+        $parameters = @{ Method = $Method; Uri = $Uri; Headers = $Headers; UseBasicParsing = $true; TimeoutSec = $TimeoutSec }
+        if ($Form) {
+            $parameters.Body = $Form
+            $parameters.ContentType = 'application/x-www-form-urlencoded'
+        }
+        return Invoke-RestMethod @parameters
+    }
+
+    if (-not $script:HttpClient) {
+        $script:HttpClient = [VeeamApiHttpClientV2]::Create()
+    }
+    $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::new($Method.ToUpperInvariant()), $Uri)
+    $timeout = [System.Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds($TimeoutSec))
+    $response = $null
+    try {
+        foreach ($name in $Headers.Keys) {
+            [void]$request.Headers.TryAddWithoutValidation($name, [string]$Headers[$name])
+        }
+        if ($Form) {
+            $pairs = [System.Collections.Generic.List[System.Collections.Generic.KeyValuePair[string, string]]]::new()
+            foreach ($name in $Form.Keys) {
+                $pairs.Add([System.Collections.Generic.KeyValuePair[string, string]]::new($name, [string]$Form[$name]))
+            }
+            $request.Content = [System.Net.Http.FormUrlEncodedContent]::new($pairs)
+        }
+        try {
+            $response = $script:HttpClient.SendAsync($request, $timeout.Token).GetAwaiter().GetResult()
+            $text = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        }
+        catch {
+            # The .NET exception itself (HttpRequestException...), not PowerShell's "Exception calling ...".
+            $exception = $_.Exception
+            while ($exception -is [System.Management.Automation.MethodInvocationException] -and $exception.InnerException) {
+                $exception = $exception.InnerException
+            }
+            if ($exception -is [System.OperationCanceledException]) {
+                $exception = [System.TimeoutException]::new("No answer within $TimeoutSec seconds.", $exception)
+            }
+            throw $exception
+        }
+        if (-not $response.IsSuccessStatusCode) {
+            $exception = [System.Exception]::new("Response status code does not indicate success: $([int]$response.StatusCode) ($($response.ReasonPhrase)).")
+            $exception.Data['HttpStatus'] = [int]$response.StatusCode
+            $exception.Data['HttpBody'] = $text
+            throw $exception
+        }
+        if ([string]::IsNullOrWhiteSpace($text)) {
+            return $null
+        }
+        return $text | ConvertFrom-Json
+    }
+    finally {
+        if ($response) {
+            $response.Dispose()
+        }
+        $request.Dispose()
+        $timeout.Dispose()
+    }
 }
 
 function Invoke-VeeamToken {
@@ -185,8 +313,7 @@ function Invoke-VeeamToken {
     )
 
     $headers = @{ 'x-api-version' = $Version; Accept = 'application/json' }
-    Invoke-RestMethod -Method Post -Uri "$apiBase/api/oauth2/token" -Headers $headers -Body $Body `
-        -ContentType 'application/x-www-form-urlencoded' -UseBasicParsing -TimeoutSec 60
+    Invoke-VeeamRequest -Method Post -Uri "$apiBase/api/oauth2/token" -Headers $headers -Form $Body -TimeoutSec 60
 }
 
 # Signs in with the newest API version this server accepts.
@@ -199,7 +326,7 @@ function Connect-VeeamApi {
         }
         catch {
             $status = Get-HttpStatusCode $_.Exception
-            $answer = if ($_.ErrorDetails) { "$($_.ErrorDetails.Message)" } else { '' }
+            $answer = Get-HttpErrorText $_
             if ($null -eq $status) {
                 throw (New-VeeamApiException -Message (Get-NoAnswerText $_.Exception) -InnerException $_.Exception)
             }
@@ -243,7 +370,7 @@ function Invoke-VeeamApi {
     for ($attempt = 1; ; $attempt++) {
         $headers = @{ Authorization = "Bearer $script:AccessToken"; 'x-api-version' = $script:ApiVersion; Accept = 'application/json' }
         try {
-            $answer = Invoke-RestMethod -Method Get -Uri $uri -Headers $headers -UseBasicParsing -TimeoutSec 120
+            $answer = Invoke-VeeamRequest -Method Get -Uri $uri -Headers $headers -TimeoutSec 120
             Write-ApiDump -Label "GET $($uri.Substring($apiBase.Length))" -Data $answer
             return $answer
         }
@@ -256,7 +383,7 @@ function Invoke-VeeamApi {
             if ($null -eq $status) {
                 throw (New-VeeamApiException -Message (Get-NoAnswerText $_.Exception) -InnerException $_.Exception)
             }
-            $answer = if ($_.ErrorDetails) { "$($_.ErrorDetails.Message)" } else { '' }
+            $answer = Get-HttpErrorText $_
             Write-ApiDump -Label "GET $($uri.Substring($apiBase.Length)) -> HTTP $status" -Data $answer
             $exception = [System.Exception]::new("The Veeam REST API answered HTTP $status to $($uri.Substring($apiBase.Length)): $answer", $_.Exception)
             $exception.Data['HttpStatus'] = $status
@@ -399,7 +526,10 @@ function Convert-Bytes {
     return '{0:N2} MB' -f ($value / 1MB)
 }
 
-# Dates come as ISO 8601 text (Windows PowerShell) or as dates (PowerShell 7).
+# Dates come as ISO 8601 text (Windows PowerShell) or as dates (PowerShell 7). One with its UTC offset
+# (+01:00) or Z is converted to this computer's time. One without, as Veeam gives the times of the VMs
+# of a session (its task sessions), is already the Veeam server's local time, taken as this computer's:
+# read as UTC, it put every VM an hour after its job in Belgian winter time, two in summer.
 function ConvertTo-LocalTime {
     param(
         $Value
@@ -409,11 +539,22 @@ function ConvertTo-LocalTime {
         return $null
     }
     if ($Value -is [datetime]) {
+        # PowerShell 7 gives a time without an offset as Unspecified, which ToLocalTime would take as UTC.
+        if ($Value.Kind -eq [System.DateTimeKind]::Unspecified) {
+            return $Value
+        }
         return $Value.ToLocalTime()
     }
-    $parsed = [datetimeoffset]::MinValue
-    if ([datetimeoffset]::TryParse([string]$Value, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal, [ref]$parsed)) {
-        return $parsed.LocalDateTime
+    $text = ([string]$Value).Trim()
+    if ($text -match '(?i)(z|[+-]\d{2}(:?\d{2})?)$' -and $text -match 'T') {
+        $parsed = [datetimeoffset]::MinValue
+        if ([datetimeoffset]::TryParse($text, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$parsed)) {
+            return $parsed.LocalDateTime
+        }
+    }
+    $local = [datetime]::MinValue
+    if ([datetime]::TryParse($text, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeLocal, [ref]$local)) {
+        return $local
     }
     return $null
 }
@@ -1107,7 +1248,7 @@ function Format-VeeamSessionHistory {
 $originalCallback = [System.Net.ServicePointManager]::ServerCertificateValidationCallback
 [System.Net.ServicePointManager]::ServerCertificateValidationCallback = [Delegate]::CreateDelegate(
     [System.Net.Security.RemoteCertificateValidationCallback],
-    [VeeamApiCertificateValidationV1],
+    [VeeamApiCertificateValidationV2],
     'Validate'
 )
 try {
@@ -1300,11 +1441,14 @@ finally {
     if ($script:AccessToken) {
         try {
             $headers = @{ Authorization = "Bearer $script:AccessToken"; 'x-api-version' = $script:ApiVersion }
-            Invoke-RestMethod -Method Post -Uri "$apiBase/api/oauth2/logout" -Headers $headers -UseBasicParsing -TimeoutSec 30 | Out-Null
+            Invoke-VeeamRequest -Method Post -Uri "$apiBase/api/oauth2/logout" -Headers $headers -TimeoutSec 30 | Out-Null
         }
         catch {
             Write-Verbose "Veeam REST API sign-out failed: $($_.Exception.Message)"
         }
+    }
+    if ($script:HttpClient) {
+        $script:HttpClient.Dispose()
     }
     [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $originalCallback
     Write-Progress -Id 10 -Activity $progressActivity -Completed
