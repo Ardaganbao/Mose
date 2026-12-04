@@ -319,6 +319,72 @@ $MoseDefaultReportTitle = '{Client} report {Date}'
 $MoseInventoryTables = [ordered]@{ PhysicalSystem = 'Physical System'; VirtualSystem = 'Virtual System'; Software = 'Software' }
 $MoseInventoryTitle = 'Infrastructure detail'
 
+# True for a character written as its HTML code: the emoji of the Basic Multilingual Plane (U+26A0 warning,
+# U+2705 check mark, U+274C cross, U+26AA white circle...), with the FE0F and zero-width joiner parts of
+# emoji. Plain symbols such as arrows (U+2192) and dashes (U+2014) are not.
+function Test-MoseIconChar {
+    param(
+        [int]$CodePoint
+    )
+
+    return ($CodePoint -ge 0x2300 -and $CodePoint -le 0x23FF) -or ($CodePoint -ge 0x25A0 -and $CodePoint -le 0x27BF) -or
+        ($CodePoint -ge 0x2B00 -and $CodePoint -le 0x2BFF) -or $CodePoint -in 0x2139, 0x200D, 0x20E3, 0x3030, 0x303D, 0x3297, 0x3299, 0xFE0F
+}
+
+# Every emoji of a text as its HTML code, uppercase, one per character: the green circle is &#x1F7E2;, the
+# warning sign &#x26A0;&#xFE0F;.
+function Convert-MoseIconText {
+    param(
+        [string]$Text
+    )
+
+    $builder = New-Object System.Text.StringBuilder
+    for ($i = 0; $i -lt $Text.Length; $i++) {
+        $char = $Text[$i]
+        if ([char]::IsHighSurrogate($char) -and $i + 1 -lt $Text.Length -and [char]::IsLowSurrogate($Text[$i + 1])) {
+            # Above U+FFFF (the coloured circles U+1F7E2...): every one is an emoji or a rare symbol.
+            [void]$builder.Append(('&#x{0:X4};' -f [char]::ConvertToUtf32($char, $Text[$i + 1])))
+            $i++
+        }
+        elseif (Test-MoseIconChar ([int]$char)) {
+            [void]$builder.Append(('&#x{0:X4};' -f [int]$char))
+        }
+        else {
+            [void]$builder.Append($char)
+        }
+    }
+    return $builder.ToString()
+}
+
+# The report's emoji as HTML codes: WordPress's Markdown block breaks on the characters themselves, and
+# shows the codes as the icons (the PDF of the page too). Not inside code (``` blocks and `inline`), where
+# a code would show as text.
+function ConvertTo-MoseIconCodes {
+    param(
+        [string]$Text
+    )
+
+    $lines = $Text -split "`n"
+    $inFence = $false
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $line = $lines[$i]
+        if ($line -match '^\s*(```|~~~)') {
+            $inFence = -not $inFence
+            continue
+        }
+        # Plain ASCII, as many bytes as characters: nothing to do (most lines).
+        if ($inFence -or [System.Text.Encoding]::UTF8.GetByteCount($line) -eq $line.Length) {
+            continue
+        }
+        $parts = [regex]::Split($line, '(`+[^`]*`+)')
+        for ($p = 0; $p -lt $parts.Count; $p += 2) {
+            $parts[$p] = Convert-MoseIconText $parts[$p]
+        }
+        $lines[$i] = -join $parts
+    }
+    return $lines -join "`n"
+}
+
 # Markdown heading of a report line. Markdown stops at ######, so a deeper level becomes a bold line
 # instead of being merged with the level above.
 function Format-MoseHeading {
