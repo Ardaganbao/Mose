@@ -512,6 +512,23 @@ function Add-ToLayoutSection {
     }
 }
 
+# The same in a window (LayoutWindow.ps1): the sections as a tree to arrange with the mouse.
+# Changes $layout when OK is pressed after a change, saved with the rest of the configuration.
+function Edit-ReportLayoutWindow {
+    . (Join-Path $PSScriptRoot 'LayoutWindow.ps1')
+    $sections = Get-MoseReportSections -Layout $script:layout -Targets $targets.ToArray()
+    Write-Host "The report layout is open in a window: OK keeps the changes, saved here with S." -ForegroundColor DarkGray
+    $result = Show-MoseLayoutWindow -Sections $sections -Title "$(Get-MoseProperty $script:layout 'Title')" `
+        -Unlisted "$(Get-MoseProperty $script:layout 'Unlisted')" -Client $client -Targets $targets.ToArray()
+    if (-not $result) {
+        Write-Host "The report layout was not changed." -ForegroundColor DarkGray
+        return
+    }
+    $script:layout = $result.Layout
+    $kind = if ($result.Layout) { 'changed' } else { 'back to the default one' }
+    Write-Host "Report layout $kind in the window. Save it with S." -ForegroundColor Green
+}
+
 # Menu to build the report sections (## headings) and attach the servers (###) to them.
 # Changes $layout, saved with the rest of the configuration.
 function Edit-ReportLayout {
@@ -571,7 +588,7 @@ function Edit-ReportLayout {
         Write-Host "  N new section or subsection   A attach servers or tables to a section   M move   H hide/show"
         Write-Host "  T change the title of a server, table or section   W write the text of a section"
         Write-Host "  X remove a section (its servers and tables stay)   R report title   J edit as JSON   D default layout"
-        Write-Host "  P preview the report with sample data   B back"
+        Write-Host "  P preview the report with sample data   G edit it in a window   B back"
         $choice = Read-Answer 'Choice'
 
         if ($choice -match '^[Nn]$') {
@@ -734,6 +751,13 @@ function Edit-ReportLayout {
                 $title = ''
                 $unlisted = ''
             }
+            continue
+        }
+        elseif ($choice -match '^[Gg]$') {
+            Edit-ReportLayoutWindow
+            $sections = Get-MoseReportSections -Layout $script:layout -Targets $targets.ToArray()
+            $title = "$(Get-MoseProperty $script:layout 'Title')"
+            $unlisted = "$(Get-MoseProperty $script:layout 'Unlisted')"
             continue
         }
         elseif ($choice -match '^[Pp]$') {
@@ -1123,6 +1147,7 @@ while ($true) {
     Write-Host "   P. Saved logins and tokens: edit or remove them, and the servers that use each"
     Write-Host "   I. Inventory: lines of the Software ($($software.Count)) and Physical System ($($machines.Count)) tables"
     Write-Host "   L. Report layout ($layoutText): the report sections and the servers in each"
+    Write-Host "   G. Report layout in a window: the same, arranged with the mouse"
     Write-Host "   C. Client name: $client"
     # Not when Report.ps1 started this: it keeps the password it was given, for the Commvault modules.
     if (-not $VaultUnlocked) {
@@ -1130,7 +1155,7 @@ while ($true) {
     }
     Write-Host ""
 
-    $choice = Read-Answer 'Module number to add servers, R to remove one, P for the saved logins, I for the inventory, L for the report layout, C for the client name, V for the vault password, S to save, Q to quit without saving'
+    $choice = Read-Answer 'Module number to add servers, R to remove one, P for the saved logins, I for the inventory, L for the report layout (G in a window), C for the client name, V for the vault password, S to save, Q to quit without saving'
     $number = 0
 
     if ([int]::TryParse($choice, [ref]$number) -and $number -ge 1 -and $number -le $moduleKeys.Count) {
@@ -1174,6 +1199,9 @@ while ($true) {
     }
     elseif ($choice -match '^[Ll]$') {
         Edit-ReportLayout
+    }
+    elseif ($choice -match '^[Gg]$') {
+        Edit-ReportLayoutWindow
     }
     elseif ($choice -match '^[Cc]$') {
         $client = Read-Answer 'Client name (report title and file name)' $client

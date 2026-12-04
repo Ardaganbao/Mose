@@ -9,6 +9,7 @@
         "Update-FromGitHub.ps1",
         "helper.ps1",
         "Configure.ps1",
+        "LayoutWindow.ps1",
         "Report.ps1",
         "Renew-CommvaultToken.ps1",
         "latest-versions.json"

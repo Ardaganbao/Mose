@@ -18,6 +18,7 @@ Keep it that way: never commit a client name, IP address, host name or user name
 |---|---|
 | `Start.ps1` | Entry point. Updates every file from GitHub, then runs `Report.ps1`. |
 | `Configure.ps1` | Asks for the client: its name, the servers of each module, their credentials and the report layout. Saves everything in the vault. |
+| `LayoutWindow.ps1` | The report layout in a window (`G` in the client configuration), used by `Configure.ps1`. |
 | `Report.ps1` | Runs every configured module and writes `<Client>_Report_<yyyy-MM-dd>.md`, with the client's report layout. Starts `Configure.ps1` when nothing is configured yet. |
 | `Manager.ps1` | Script Manager window: configure the client, turn reports on/off and run them. |
 | `Update-FromGitHub.ps1` | Manual updater (whole project, or the latest release). |
@@ -77,7 +78,7 @@ The first report on a computer asks for the client. To change it later, run `.\S
 1. Enter the client name. It is the report title and file name. It is asked only the first time; `C` in the menu changes it.
 2. Pick a module by its number (iLO, iDRAC, NAS, vCenter, Hyper-V, Veeam, Commvault...), then how many servers to add.
 3. For each server, enter its IP address or host name and its login. Servers of the same module can share one login.
-4. Repeat for every module, `R` to remove a server, `L` for the [report layout](#report-layout), then `S` to save.
+4. Repeat for every module, `R` to remove a server, `L` for the [report layout](#report-layout) (`G` for the same in a window), then `S` to save.
 
 The vault password is asked first. Logins are saved as `MOSE:<module>:<server>` and the configuration as `MOSE:Config`, in the vault `SecretStore1`.
 
@@ -215,6 +216,19 @@ To change it, press `L` in the client configuration (`.\Start.ps1 -Configure`). 
 | `R` | Report title. |
 | `J` | Edit the layout as JSON in Notepad, for wildcards or sections inside sections. |
 | `D` | Back to the default layout. |
+| `G` | The same in a window (below). |
+
+### In a window
+
+Press `G` in the client configuration, or in the menu of `L`, to arrange the layout with the mouse. The window shows the report as a tree, with the heading level of each line (`##`, `###`...); a section is in bold, and a line is grey when it is hidden or in a hidden section.
+
+- Uncheck a line to hide it (a section with all it holds), check it to show it again (`H`).
+- Drag a line onto a section to put it at its end, onto another line to put it before that one, or below the list to put it at the end of the report. The buttons do the same without dragging: **Up** and **Down** in its section, **Into the section above**, **Out of its section**. Dragging needs a single-threaded window, which Windows PowerShell has and PowerShell 7 may not: the hint above the tree says which applies.
+- Select a line to change its title on the right (empty for the default title of a server or table), and the text of a section (`T`, `W`).
+- **New section** adds one after the line selected, **New section inside** in the section selected; type its title on the right. **Remove section** keeps its servers and tables in its place (`X`).
+- The report title is at the top (`R`). **Default layout** (`D`) and **Preview with sample data** (`P`) work as in the menu.
+
+**OK** keeps the changes, saved with `S` like the rest; **Cancel** leaves the layout as it was. The JSON (`J`) stays in the menu of `L`.
 
 The layout is saved with the client configuration in the vault (`S`), since titles can name servers. A server added later goes into its default section with the default layout, or at the end of the report once the layout is changed.
 
