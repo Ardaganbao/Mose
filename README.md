@@ -43,14 +43,16 @@ Keep it that way: never commit a client name, IP address, host name or user name
 Run this in PowerShell as the Windows user that will run the reports:
 
 ```powershell
-irm https://raw.githubusercontent.com/Ardaganbao/Mose/main/Start.ps1 | iex
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; irm https://raw.githubusercontent.com/Ardaganbao/Mose/main/Start.ps1 | iex
 ```
 
 It installs to `$HOME\Mose`, downloads every script and opens the Script Manager. To install to another folder:
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Ardaganbao/Mose/main/Start.ps1))) -InstallPath C:\script
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Ardaganbao/Mose/main/Start.ps1))) -InstallPath C:\script
 ```
+
+The first part turns on TLS 1.2, which GitHub requires and Windows PowerShell 5.1 does not always offer on a server: without it, `irm` fails with "Could not create SSL/TLS secure channel". Start.ps1 turns it on itself for everything after.
 
 You can also copy `Start.ps1` alone into any folder and run it: the first run there downloads every file.
 
@@ -256,9 +258,9 @@ Three tables made from what the modules read, once every server ran. By default 
 
 | Table | What it holds |
 |---|---|
-| Physical System | A row per machine: name, brand, model, serial number, Product ID and BIOS, from the iLO, iDRAC or BMC, the VMware or Hyper-V host and the NAS, merged by serial number or name. A serial number also matches another module's Product ID: Dell's iDRAC gives the board's serial number with the service tag as Product ID, and VMware gives either as the serial number. Below each other, the services it runs with their version: the ESXi or Windows of a host, the StorMagic VSA it runs (from the VMware VMs) with its support end and the name of its witness in the first column, the NAS's DSM. The witness has a row of its own only when a module reads it or a line entered with `I` names it. Then the warranty end entered with `I`; a line can give the serial number or the service tag. A machine with no name anywhere (an iDRAC that reports no host name, for a server no other module reads) is named by the address of its board. The StorMagic module reads its own VSA's version and support: its mirror partners and witness get the same unless they are StorMagic servers of the report too. |
+| Physical System | A row per machine: name, brand, model, serial number, Product ID and BIOS, from the iLO, iDRAC or BMC, the VMware or Hyper-V host and the NAS, merged by serial number or name. A serial number also matches another module's Product ID: Dell's iDRAC gives the board's serial number with the service tag as Product ID, and VMware gives either as the serial number. Below each other, the services it runs with their version: the ESXi or Windows of a host, the StorMagic VSA it runs (from the VMware VMs) with its support end and its witness in the first column (`witness SRV-WITNESS-01`), the NAS's DSM. The witness has a row of its own only when a module reads it or a line entered with `I` names it. Then the warranty end entered with `I`; a line can give the serial number or the service tag. A machine with no name anywhere (an iDRAC that reports no host name, for a server no other module reads) is named by the address of its board. The StorMagic module reads its own VSA's version and support: its mirror partners and witness get the same unless they are StorMagic servers of the report too. |
 | Virtual System | The VMs of the VMware vCenters, a table per VM folder (Production, Acceptance...), with their operating system as VMware Tools reports it, else as configured: `Windows 2019`, `Windows 11`, `CentOS 9`. vSphere's own cluster VMs (`vCLS`) are left out. |
-| Software | Veeam with its version (both Veeam modules), msSQL with the SQL Server version (`2019 CU20 (15.0.4298.1)`) and `(with Always On)` when it is on (SQL Server maintenance plans module), then the lines entered with `I` in the configuration. A line with the name of one read (`Veeam`, `msSQL`) gives its purpose, or a version to show instead. Servers with the same version share a line. |
+| Software | Veeam with its version (both Veeam modules), the vCenter (`VMware vCenter Server`, its version and build, VMware module), msSQL with the SQL Server version (`2019 CU20 (15.0.4298.1)`) and `(with Always On)` when it is on (SQL Server maintenance plans module), then the lines entered with `I` in the configuration. A line with the name of one read (`Veeam`, `msSQL`) gives its purpose, or a version to show instead. Servers with the same version share a line. |
 
 A version gets :white_check_mark: when it is the latest of its product, :warning: with the latest one when it is not, :question: when the latest is not known (a release no list has, like Windows Server 2012 R2):
 

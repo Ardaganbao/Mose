@@ -623,8 +623,8 @@ function Get-SampleMarkdown {
 ### Vm Info
 | Name | Power state | CPU | RAM GB | Provisioned RAM GB | Consumed RAM  MiB | Consumed RAM  % | OS |
 |------|-------------|-----|--------|--------------------|-------------------|-----------------|----|
-| SAMPLE-VM-01 | :green_circle: | 4 | 16384 | 16 | 9 | 56 | Microsoft Windows Server 2022 |
-| SAMPLE-VM-02 | :green_circle: | 2 | 8192 | 8 | 3 | 38 | Ubuntu Linux (64-bit) |
+| SAMPLE-VM-01 | :green_circle: | 4 | 16 | 16 | 9 | 56 | Microsoft Windows Server 2022 |
+| SAMPLE-VM-02 | :green_circle: | 2 | 8 | 8 | 3 | 38 | Ubuntu Linux (64-bit) |
 
 - (1) guest Memory usage
 - (2) Esxi Memory usage
@@ -2064,7 +2064,8 @@ function Get-PhysicalSystemMarkdown {
                 $cells = @($machineCells) + @($(if ($entry[0]) { "$($entry[1]) (witness $($entry[0]))" } else { $entry[1] }), $entry[2], $entry[3])
             }
             else {
-                $cells = @($entry[0], '', '', '', '', '') + @($entry[1], $entry[2], $entry[3])
+                # Said to be the witness, so that it is not read as the name of a machine running the service.
+                $cells = @($(if ($entry[0]) { "witness $($entry[0])" } else { '' }), '', '', '', '', '') + @($entry[1], $entry[2], $entry[3])
             }
             $cells = @($cells | ForEach-Object { Format-InventoryCell $_ })
             $text += "`n| $($cells -join ' | ') |"

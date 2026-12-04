@@ -735,6 +735,54 @@ if ($null -eq $omehp ) {
     $omehp = $ComputerSystems.Oem.Hp
     $ManagedByoemhp = $ManagedBy.Oem.Hp
 }
+# The iLO's licence (iLO Advanced...) and its own host name, from the manager: its LicenseService, and
+# its network settings (NetworkProtocol; iLO 4: NetworkService), else its network interfaces. Links are
+# @odata.id from iLO 5, href on iLO 4. Best-effort: an iLO that has neither leaves the cells empty.
+Write-Progress -Activity "Reading the iLO licence and host name"
+$iloLicense = ''
+$iloHostName = ''
+$manager = @($ManagedBy | Where-Object { $_ }) | Select-Object -First 1
+if ($manager) {
+    try {
+        $licenseLink = $ManagedByoemhp.Links.LicenseService
+        $licenseUri = if ($licenseLink.'@odata.id') { "$($licenseLink.'@odata.id')" } else { "$($licenseLink.href)" }
+        $license = @(Get-RedfishCollectionResources -Server $server -CollectionUri $licenseUri -Session $session | Where-Object { $_.License }) | Select-Object -First 1
+        if ($license) {
+            $iloLicense = "$($license.License)"
+            if ("$($license.LicenseType)" -and "$($license.LicenseType)" -ne $iloLicense) {
+                $iloLicense += " ($($license.LicenseType))"
+            }
+        }
+    }
+    catch {
+        Write-Verbose "The iLO licence of $server could not be read: $($_.Exception.Message)"
+    }
+    try {
+        $networkLink = @($manager.NetworkProtocol, $manager.Links.NetworkService, $manager.NetworkService | Where-Object { $_ }) | Select-Object -First 1
+        $networkUri = if ($networkLink.'@odata.id') { "$($networkLink.'@odata.id')" } else { "$($networkLink.href)" }
+        if ($networkUri) {
+            $network = Get-RedfishData -server $server -endpoint $networkUri -session $session
+            $iloHostName = if ("$($network.FQDN)") { "$($network.FQDN)" } else { "$($network.HostName)" }
+        }
+    }
+    catch {
+        Write-Verbose "The iLO network settings of $server could not be read: $($_.Exception.Message)"
+    }
+    if (-not $iloHostName) {
+        try {
+            $nicLink = @($manager.EthernetInterfaces, $manager.Links.EthernetNICs | Where-Object { $_ }) | Select-Object -First 1
+            $nicUri = if ($nicLink.'@odata.id') { "$($nicLink.'@odata.id')" } else { "$($nicLink.href)" }
+            $nic = @(Get-RedfishCollectionResources -Server $server -CollectionUri $nicUri -Session $session | Where-Object { "$($_.FQDN)" -or "$($_.HostName)" }) | Select-Object -First 1
+            if ($nic) {
+                $iloHostName = if ("$($nic.FQDN)") { "$($nic.FQDN)" } else { "$($nic.HostName)" }
+            }
+        }
+        catch {
+            Write-Verbose "The iLO host name of $server could not be read: $($_.Exception.Message)"
+        }
+    }
+}
+
 Write-Progress -Activity "Build the report body"
 
 # For the report's Physical System table (Report.ps1).
@@ -758,10 +806,10 @@ $Body += "| System ROM Family         | $($omehp.Bios.Current.Family)           
 $Body += "| Backup ROM                | $($omehp.Bios.Backup.VersionString)      |`n"
 $Body += "| Backup ROM Date           | $($omehp.Bios.Backup.Date)               |`n"
 $Body += "| Backup ROM Family         | $($omehp.Bios.Backup.Family)             |`n"
-$Body += "| License Type              | $($ilolicenseservice.License)            |`n"
+$Body += "| License Type              | $iloLicense            |`n"
 $Body += "| iLO Firmware Version      | $($ManagedByoemhp.Firmware.Current.VersionString) ($($ManagedByoemhp.Firmware.Current.Date))     |`n"
 $Body += "| IPv4 Address              | $($server)                               |`n"
-$Body += "| iLO Hostname              | $($ethernetinterfaces.FQDN)              |`n"
+$Body += "| iLO Hostname              | $iloHostName              |`n"
 
 $Body += "`n"
 

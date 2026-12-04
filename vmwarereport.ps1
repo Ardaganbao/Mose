@@ -114,6 +114,11 @@ $Body = "### VMware`n"
 if ($isStandaloneEsx) {
   $Body += "`n> Read directly from the ESXi host, without a vCenter: there are no VM folders, so every VM is listed under the host.`n"
 }
+else {
+  # The vCenter itself: its version here, and a line of the report's Software table (Report.ps1).
+  $Body += "`n| vCenter Server | Version | Build |`n|---|---|---|`n| $server | $($viServer.Version) | $($viServer.Build) |`n"
+  [pscustomobject]@{ MoseInventory = 'Software'; Name = 'VMware vCenter Server'; Version = "$($viServer.Version) (build $($viServer.Build))"; Purpose = "Management of the VMware hosts ($server)"; Server = $server }
+}
 #$Body += "> :warning: You are running HPE Customized Image ESXi 6.0.0 Update 2 version 600.9.5.0.48 released on April 2016 and based on ESXi 6.0.0 Update 2 Vmkernel Release Build 3620759.`n"
 
 
@@ -269,7 +274,8 @@ foreach ($vInfo in $vInfoList) {
     $granted = 0
     $Powerstate = "OFF"
   }
-  $vInfoListMD += "| $( $vInfo.Name )               |  $( $Powerstate  ) | $( $vInfo.NumCpu  )  |  $( $vInfo.MemoryMB  ) |   $( [Math]::Round(($granted/1024  ) ) )          |  $( [Math]::Round(($active/1024  ) ) )  |  $( [Math]::Round(($usage ) ) )       | $( $extra.OSFullName  )                |`n"
+  # RAM in GB (MemoryGB, not MemoryMB); the memory counters are in KB: granted / 1MB is GB, active / 1024 MiB.
+  $vInfoListMD += "| $( $vInfo.Name )               |  $( $Powerstate  ) | $( $vInfo.NumCpu  )  |  $( [Math]::Round($vInfo.MemoryGB, 1) ) |   $( [Math]::Round(($granted / 1MB), 1) )          |  $( [Math]::Round(($active/1024  ) ) )  |  $( [Math]::Round(($usage ) ) )       | $( $extra.OSFullName  )                |`n"
 
   # vSphere's own cluster VMs are left out. The OS as VMware Tools reports it, else as configured.
   if ($vInfo.Name -notlike 'vCLS*') {

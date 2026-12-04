@@ -402,20 +402,26 @@ $dsmMark = if ($dsmUpToDate -eq $true) { ':white_check_mark:' } elseif ($dsmUpTo
 $Body = "#### Check NAS Synology $($info.model) ( $($server) - SN: $($info.serial)) :`n"
 $Body += "| disk           | status                     |  model             |  size_total       |SMART status       |`n"
 $Body += "|------------------|----------------------------|--------------|---------|---------|`n"
-$status = "normal"
+# A disk is fine when its status and its SMART status are normal. sys_partition_normal is DSM's
+# "Initialized": a healthy disk with the DSM system partition that no storage pool uses (unused, or
+# waiting to be added), named below rather than counted as a fault or hidden in "all normal".
+$faulty = New-Object System.Collections.Generic.List[string]
+$unused = New-Object System.Collections.Generic.List[string]
 foreach ($disk in $disks){
 $Body += "|$($disk.name)|$($disk.status)|$($disk.model)|$(Convert-Bytes ($disk.size_total))|$($disk.smart_status)|`n"
- if($disk.smart_status -ne "normal") {
-    $status = $disk.smart_status
- }
-  if($disk.status -ne "normal") {
-    $status = $disk.smart_status
- }
+  if ("$($disk.smart_status)" -ne 'normal' -or "$($disk.status)" -notin 'normal', 'sys_partition_normal') {
+    $faulty.Add("$($disk.name)")
+  }
+  elseif ("$($disk.status)" -eq 'sys_partition_normal') {
+    $unused.Add("$($disk.name)")
+  }
 }
-if($status-eq "normal" ){
-   $Body += "`n- :white_check_mark: All disk normal!`n"
+if ($faulty.Count -gt 0) {
+   $Body += "`n- :warning: Check the disk: $($faulty -join ', ')`n"
+} elseif ($unused.Count -gt 0) {
+   $Body += "`n- :white_check_mark: All disks healthy (SMART normal). $($unused -join ', '): initialized but used by no storage pool (status sys_partition_normal, Initialized in DSM).`n"
 } else {
-   $Body += "`n- :warning: Check the disk !`n"
+   $Body += "`n- :white_check_mark: All disk normal!`n"
 }
 
  $Body += "- NAS version : $($info.firmware_ver) $dsmMark`n"
