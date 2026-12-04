@@ -1648,14 +1648,20 @@ function Get-EsxiLatestBuilds {
 }
 
 # The latest build of each Windows Server release (20348...) in Microsoft's release information
-# page: the newest of its update history (20348.5773), and the newest of its hotpatch calendar when
-# that is a hotpatch, which a hotpatched server runs instead in the months between two restarts.
+# page: the newest monthly security update of its update history (update type B, 20348.5773), the
+# newest of its hotpatch calendar when that is a hotpatch, which a hotpatched server runs instead in
+# the months between two restarts, and a newer out-of-band update (OOB) when there is one. An OOB
+# fixes one issue and is often only in the Microsoft Update Catalog, never offered by Windows Update
+# or WSUS, and the optional previews (C, D) are not needed either: a server is up to date with the
+# B, and the report only names the OOB. A release without any B row takes its newest build.
 function Get-WindowsLatestBuilds {
     param(
         [string]$Html
     )
 
-    $latest = @{}
+    $monthly = @{}
+    $newest = @{}
+    $outOfBand = @{}
     $calendar = @{}
     foreach ($table in [regex]::Matches($Html, '(?s)<table[^>]*\bid="(historyTable|HotpatchCalendar)_[^"]*"[^>]*>(.*?)</table>')) {
         foreach ($row in [regex]::Matches($table.Groups[2].Value, '(?s)<tr[^>]*>(.*?)</tr>')) {
@@ -1666,8 +1672,18 @@ function Get-WindowsLatestBuilds {
             $release = $cell.Groups[1].Value
             $patch = [int]$cell.Groups[2].Value
             if ($table.Groups[1].Value -eq 'historyTable') {
-                if (-not $latest.ContainsKey($release) -or $patch -gt $latest[$release].Patch) {
-                    $latest[$release] = [pscustomobject]@{ Build = "$release.$patch"; Patch = $patch; Hotpatch = '' }
+                # The Update type column: 2026-11 B, 2026-11 OOB, 2026-10 D...
+                $type = [regex]::Match($row.Groups[1].Value, '<td[^>]*>\s*\d{4}-\d{2}\s+([A-Za-z]+)\s*</td>').Groups[1].Value.ToUpperInvariant()
+                $kb = [regex]::Match($row.Groups[1].Value, '\bKB\d{6,8}\b').Value
+                $entry = [pscustomobject]@{ Patch = $patch; Kb = $kb }
+                if (-not $newest.ContainsKey($release) -or $patch -gt $newest[$release].Patch) {
+                    $newest[$release] = $entry
+                }
+                if ($type -eq 'B' -and (-not $monthly.ContainsKey($release) -or $patch -gt $monthly[$release].Patch)) {
+                    $monthly[$release] = $entry
+                }
+                if ($type -eq 'OOB' -and (-not $outOfBand.ContainsKey($release) -or $patch -gt $outOfBand[$release].Patch)) {
+                    $outOfBand[$release] = $entry
                 }
             }
             elseif (-not $calendar.ContainsKey($release) -or $patch -gt $calendar[$release].Patch) {
@@ -1676,10 +1692,18 @@ function Get-WindowsLatestBuilds {
             }
         }
     }
-    foreach ($release in $calendar.Keys) {
-        if ($latest.ContainsKey($release) -and $calendar[$release].IsHotpatch) {
-            $latest[$release].Hotpatch = "$release.$($calendar[$release].Patch)"
+    $latest = @{}
+    foreach ($release in $newest.Keys) {
+        $reference = if ($monthly.ContainsKey($release)) { $monthly[$release] } else { $newest[$release] }
+        $build = [pscustomobject]@{ Build = "$release.$($reference.Patch)"; Patch = $reference.Patch; Hotpatch = ''; OutOfBand = ''; OutOfBandKb = '' }
+        if ($outOfBand.ContainsKey($release) -and $outOfBand[$release].Patch -gt $reference.Patch) {
+            $build.OutOfBand = "$release.$($outOfBand[$release].Patch)"
+            $build.OutOfBandKb = $outOfBand[$release].Kb
         }
+        if ($calendar.ContainsKey($release) -and $calendar[$release].IsHotpatch) {
+            $build.Hotpatch = "$release.$($calendar[$release].Patch)"
+        }
+        $latest[$release] = $build
     }
     return $latest
 }
@@ -1696,6 +1720,8 @@ function Get-VersionMark {
     $upToDate = Get-MoseProperty $Service 'UpToDate'
     $newer = "$(Get-MoseProperty $Service 'Latest')"
     $version = "$(Get-MoseProperty $Service 'Version')"
+    # After the up-to-date mark: a newer update that is not needed (Windows out-of-band).
+    $note = ''
     switch ("$(Get-MoseProperty $Service 'Product')") {
         'ESXi' {
             $hostVersion = $null
@@ -1730,6 +1756,13 @@ function Get-VersionMark {
                     $upToDate = $patch -ge [int]$Matches[1] -or "$(Get-MoseProperty $newest 'Hotpatch')" -eq "$release.$patch"
                     $newer = $newestBuild
                 }
+                # An out-of-band update after the monthly one: named, but not needed (see Get-WindowsLatestBuilds).
+                $outOfBand = "$(Get-MoseProperty $newest 'OutOfBand')"
+                if ($outOfBand -match '\.(\d+)$' -and $patch -lt [int]$Matches[1]) {
+                    $kb = "$(Get-MoseProperty $newest 'OutOfBandKb')"
+                    $link = if ($kb) { ", [$kb](https://support.microsoft.com/help/$($kb -replace '^KB', ''))" } else { '' }
+                    $note = "out-of-band $outOfBand$link`: only for the issue it fixes"
+                }
             }
         }
         'DSM' {
@@ -1752,6 +1785,9 @@ function Get-VersionMark {
         return ':question:'
     }
     if ($upToDate) {
+        if ($note) {
+            return ":white_check_mark: ($note)"
+        }
         return ':white_check_mark:'
     }
     if ($newer) {
