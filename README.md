@@ -175,6 +175,9 @@ cd $HOME\Mose
 .\Start.ps1 -Keeper      # update, then import or export Keeper entries over its API (not the report)
 .\Start.ps1 -Keeper -Gui # the same in a window, also opened by Keeper import/export in the Script Manager
 .\Start.ps1 -Skills      # update, then install or update the Claude skills (not the report)
+.\Start.ps1 -ForceOnlineWU  # as administrator: update, then switch this computer to Microsoft's updates and install them (not the report)
+.\Start.ps1 -ForceWSUSWU -WsusServer wsus01  # as administrator: the same from a WSUS server (asked for without -WsusServer)
+.\Start.ps1 -CleanWUBackup  # as administrator: update, then delete the Windows Update backups those two leave
 .\Start.ps1 -Gui         # update, then open the Script Manager
 .\Manager.ps1            # open the Script Manager without updating
 .\Start.ps1 -UpdateOnly  # update only
@@ -182,6 +185,8 @@ cd $HOME\Mose
 .\Start.ps1 -Version v1.0.0-rc.1  # update to a tag, branch or commit instead of the latest
 ```
 
+- `-ForceOnlineWU` runs `Force-Online-WU.ps1` and `-ForceWSUSWU` runs `Force-WSUS-Client.ps1`: they reset the Windows Update cache and install the updates at once, without a confirmation. Add `-DeepReset $false` to keep the cache, e.g. to run again after error 0x80244010. For their other parameters (port, SSL, reboot...), run the scripts themselves.
+- Each reset leaves a backup of the cache, `C:\Windows\SoftwareDistribution.bak_<date>_<time>` and `C:\Windows\System32\catroot2.bak_<date>_<time>`. Once Windows Update works again, `-CleanWUBackup` (or `Clean-WU-Backup.ps1` in the Script Manager) lists them with their size and deletes them after a confirmation. `.\Clean-WU-Backup.ps1 -OlderThanDays 7` keeps the recent ones, and `-WhatIf` only lists them.
 - The report asks for the SecretStore vault password.
 - From the Script Manager, the report and the configuration open in their own window to ask for it. The output also appears at the bottom of the Script Manager.
 - The report is saved next to the scripts as `<Client>_Report_<yyyy-MM-dd>.md` and opened in Notepad.

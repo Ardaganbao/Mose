@@ -78,6 +78,29 @@ param(
     [Parameter()]
     [switch]$Skills,
 
+    # Switch this computer to Microsoft's online updates and install them (Force-Online-WU.ps1) after
+    # updating, instead of the report. As administrator.
+    [Parameter()]
+    [switch]$ForceOnlineWU,
+
+    # Switch this computer to a WSUS server and install its updates (Force-WSUS-Client.ps1) after updating,
+    # instead of the report. As administrator.
+    [Parameter()]
+    [switch]$ForceWSUSWU,
+
+    # With -ForceWSUSWU: the WSUS server, without http://. Asked when not given.
+    [Parameter()]
+    [string]$WsusServer,
+
+    # With -ForceOnlineWU or -ForceWSUSWU: $false keeps the Windows Update cache instead of resetting it.
+    [Parameter()]
+    [bool]$DeepReset = $true,
+
+    # List the Windows Update backups those two leave, and delete them after a confirmation
+    # (Clean-WU-Backup.ps1), after updating, instead of the report. As administrator.
+    [Parameter()]
+    [switch]$CleanWUBackup,
+
     # Set internally when the script restarts after all updates were downloaded.
     [Parameter(DontShow)]
     [switch]$UpdatesApplied,
@@ -92,8 +115,15 @@ param(
 )
 
 # Before the update, so that nothing runs for a mistake.
-if ($MultiClientMode -and ($Gui -or $Keeper -or $Skills -or $UpdateOnly)) {
-    $with = @('Gui', 'Keeper', 'Skills', 'UpdateOnly' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" }) -join ', '
+$updateTools = @('ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" })
+if ($updateTools.Count -gt 1) {
+    throw "Only one at a time: $($updateTools -join ', ')."
+}
+if ($WsusServer -and -not $ForceWSUSWU) {
+    throw "-WsusServer goes with -ForceWSUSWU."
+}
+if ($MultiClientMode -and ($Gui -or $Keeper -or $Skills -or $ForceOnlineWU -or $ForceWSUSWU -or $CleanWUBackup -or $UpdateOnly)) {
+    $with = @('Gui', 'Keeper', 'Skills', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'UpdateOnly' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" }) -join ', '
     throw "-MultiClientMode goes with the report (alone, or with -DryRun, -DebugLog, -Only or -Choose) and with -Configure, not with $with."
 }
 
@@ -343,6 +373,9 @@ elseif (-not $Quiet) {
     Write-Host "  .\Start.ps1 -Keeper      Import or export Keeper entries over its API" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -Keeper -Gui The same in a window" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -Skills      Install or update the Claude skills (health-check summary)" -ForegroundColor DarkGray
+    Write-Host "  .\Start.ps1 -ForceOnlineWU  As administrator: switch this computer to Microsoft's updates and install them" -ForegroundColor DarkGray
+    Write-Host "  .\Start.ps1 -ForceWSUSWU -WsusServer wsus01  As administrator: the same from a WSUS server" -ForegroundColor DarkGray
+    Write-Host "  .\Start.ps1 -CleanWUBackup  As administrator: delete the Windows Update backups those two leave" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -Gui         Open the Script Manager to turn reports on/off and run them" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -UpdateOnly  Update without running anything" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -SkipUpdate  Run without checking GitHub" -ForegroundColor DarkGray
@@ -632,6 +665,22 @@ if ($Keeper) {
 
 if ($Skills) {
     & (Join-Path $PSScriptRoot "Install-Skills.ps1")
+    return
+}
+
+if ($CleanWUBackup) {
+    & (Join-Path $PSScriptRoot "Clean-WU-Backup.ps1")
+    return
+}
+
+if ($ForceOnlineWU -or $ForceWSUSWU) {
+    $updateParameters = @{ DeepReset = $DeepReset }
+    if ($WsusServer) {
+        $updateParameters.WsusServer = $WsusServer
+    }
+    # Written without strict mode, which is on here.
+    Set-StrictMode -Off
+    & (Join-Path $PSScriptRoot $(if ($ForceOnlineWU) { "Force-Online-WU.ps1" } else { "Force-WSUS-Client.ps1" })) @updateParameters
     return
 }
 

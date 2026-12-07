@@ -14,7 +14,8 @@
         "Renew-CommvaultToken.ps1",
         "latest-versions.json",
         "Force-Online-WU.ps1",
-        "Force-WSUS-Client.ps1"
+        "Force-WSUS-Client.ps1",
+        "Clean-WU-Backup.ps1"
     ],
     "Modules": [
         "IDRAC.ps1",
@@ -46,6 +47,7 @@
     ],
     "Tools": [
         "Force-Online-WU.ps1",
-        "Force-WSUS-Client.ps1"
+        "Force-WSUS-Client.ps1",
+        "Clean-WU-Backup.ps1"
     ]
 }
