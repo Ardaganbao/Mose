@@ -1,0 +1,321 @@
+﻿<#
+.SYNOPSIS
+    Aggressively rebind a Windows client to WSUS, reset WU components, force scan, download, install, and report to WSUS.
+
+.PARAMETER WsusServer
+    FQDN or URL host of the WSUS server (without scheme).
+
+.PARAMETER Port
+    Port for WSUS (default 8530 for HTTP, 8531 for HTTPS).
+
+.PARAMETER UseSsl
+    Use HTTPS (default: $false). If $true and no Port supplied, defaults to 8531.
+
+.PARAMETER TargetGroup
+    Optional WSUS client-side target group. Requires TargetGroupEnabled=1.
+
+.PARAMETER ForceReboot
+    If updates require a reboot, forcibly restarts the machine with a short countdown.
+
+.PARAMETER ResetProxy
+    Resets WinHTTP proxy to direct. Useful if proxy causes WU failures.
+
+.PARAMETER DeepReset
+    Resets SoftwareDistribution and catroot2 (default: $true). Use $false to run again after error
+    0x80244010: the reset deletes what the earlier scans already read from WSUS.
+
+.NOTES
+    Run as Administrator. Tested on Windows 10/11 and Server 2016+.
+#>
+
+[CmdletBinding(SupportsShouldProcess=$true)]
+param(
+    [Parameter(Mandatory=$true)]
+    [ValidateNotNullOrEmpty()]
+    [string]$WsusServer,
+
+    [int]$Port,
+
+    [bool]$UseSsl = $false,
+
+    [string]$TargetGroup,
+
+    [bool]$ForceReboot = $false,
+
+    [bool]$ResetProxy = $false,
+
+    [bool]$DeepReset = $true
+)
+
+# region Helpers
+function Assert-Admin {
+    $isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()
+    ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if (-not $isAdmin) { throw "Run this script from an elevated PowerShell session (Run as Administrator)." }
+}
+
+function Write-Stage($msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
+function Write-Info($msg)  { Write-Host "[*] $msg" -ForegroundColor Gray }
+function Write-Warn($msg)  { Write-Host "[!] $msg" -ForegroundColor Yellow }
+function Write-Ok($msg)    { Write-Host "[✓] $msg" -ForegroundColor Green }
+function Write-Err($msg)   { Write-Host "[✗] $msg" -ForegroundColor Red }
+
+
+Assert-Admin
+$ErrorActionPreference = 'Stop'
+
+# Create a transcript/log
+$logRoot = Join-Path $env:ProgramData "WSUS-Force"
+if (-not (Test-Path $logRoot)) { New-Item -ItemType Directory -Path $logRoot | Out-Null }
+$logFile = Join-Path $logRoot ("WSUS-Force_{0:yyyyMMdd_HHmmss}.log" -f (Get-Date))
+Start-Transcript -Path $logFile | Out-Null
+
+try {
+    Write-Stage "Input normalization"
+    if (-not $Port) {
+        $Port = if ($UseSsl) { 8531 } else { 8530 }
+    }
+    $scheme = if ($UseSsl) { 'https' } else { 'http' }
+    $wuUrl  = "$($scheme)://$WsusServer`:$Port"
+    Write-Info "WSUS URL will be: $wuUrl"
+
+    # region Stop update services and prepare reset
+    Write-Stage "Stopping services and preparing reset"
+    $services = @('wuauserv','bits','cryptsvc','trustedinstaller')
+    foreach ($svc in $services) {
+        try {
+            $s = Get-Service -Name $svc -ErrorAction SilentlyContinue
+            if ($s -and $s.Status -ne 'Stopped') {
+                Write-Info "Stopping service: $svc"
+                Stop-Service -Name $svc -Force -ErrorAction SilentlyContinue
+                $s.WaitForStatus('Stopped','00:00:25')
+            }
+        } catch { Write-Warn "Could not stop $($svc): $($_.Exception.Message)" }
+    }
+
+    if ($ResetProxy) {
+        Write-Info "Resetting WinHTTP proxy"
+        & netsh winhttp reset proxy | Out-Null
+    }
+
+    # Clear SusClientId (forces re-registration with WSUS)
+    #Write-Info "Clearing SusClientId/PingID to force re-registration"
+    #$wuKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate"
+    #foreach ($name in @('SusClientId','SusClientIdValidation','AccountDomainSid','PingID')) {
+    #    if (Get-ItemProperty -Path $wuKey -Name $name -ErrorAction SilentlyContinue) {
+    #        Remove-ItemProperty -Path $wuKey -Name $name -ErrorAction SilentlyContinue
+    #    }
+    #}
+
+    # Reset SoftwareDistribution and catroot2
+    $sd = Join-Path $env:windir "SoftwareDistribution"
+    $cr = Join-Path $env:windir "System32\catroot2"
+
+    $resetPaths = @()
+    if ($DeepReset) { $resetPaths = @($sd,$cr) } else { Write-Info "Keeping SoftwareDistribution and catroot2 (DeepReset is off)" }
+    foreach ($path in $resetPaths) {
+        if (Test-Path $path) {
+            $bak = "$path.bak_{0:yyyyMMdd_HHmmss}" -f (Get-Date)
+            Write-Info "Resetting $path -> $bak"
+            try {
+                Rename-Item -Path $path -NewName $bak -ErrorAction SilentlyContinue
+            } catch {
+                Write-Warn "Rename failed, attempting delete of contents"
+                Get-ChildItem -Path $path -Recurse -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    # endregion
+
+    # region Configure WSUS policy (Local Policy via registry)
+    Write-Stage "Configuring WSUS policy (local machine)"
+    $polRoot = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate"
+    $auKey   = Join-Path $polRoot "AU"
+    if (-not (Test-Path $polRoot)) { New-Item -Path $polRoot -Force | Out-Null }
+    if (-not (Test-Path $auKey))   { New-Item -Path $auKey -Force   | Out-Null }
+
+    New-ItemProperty -Path $polRoot -Name WUServer       -PropertyType String -Value $wuUrl -Force | Out-Null
+    New-ItemProperty -Path $polRoot -Name WUStatusServer -PropertyType String -Value $wuUrl -Force | Out-Null
+    New-ItemProperty -Path $auKey   -Name UseWUServer    -PropertyType DWord  -Value 1 -Force | Out-Null
+
+    if ($TargetGroup) {
+        New-ItemProperty -Path $polRoot -Name TargetGroup        -PropertyType String -Value $TargetGroup -Force | Out-Null
+        New-ItemProperty -Path $polRoot -Name TargetGroupEnabled -PropertyType DWord  -Value 1 -Force | Out-Null
+    }
+
+    # Aggressive AU options: auto download + schedule install, frequent detection
+    # AUOptions = 4 (Auto download & schedule install)
+    New-ItemProperty -Path $auKey -Name AUOptions                   -PropertyType DWord -Value 4 -Force | Out-Null
+    New-ItemProperty -Path $auKey -Name DetectionFrequencyEnabled   -PropertyType DWord -Value 1 -Force | Out-Null
+    New-ItemProperty -Path $auKey -Name DetectionFrequency          -PropertyType DWord -Value 1 -Force | Out-Null  # every 1 hour
+    # Respect logged-on users by default; change to 0 to allow forced reboot even if someone is logged in
+    New-ItemProperty -Path $auKey -Name NoAutoRebootWithLoggedOnUsers -PropertyType DWord -Value ($(if ($ForceReboot) {0}else{1})) -Force | Out-Null
+
+    Write-Ok "WSUS policy written. (Local GP may be overridden by domain GPO on next refresh.)"
+    # endregion
+
+    # region Restart services
+    Write-Stage "Starting services"
+    foreach ($svc in @('cryptsvc','bits','wuauserv','trustedinstaller')) {
+        try {
+            Write-Info "Starting service: $svc"
+            Start-Service -Name $svc -ErrorAction SilentlyContinue
+            (Get-Service $svc).WaitForStatus('Running','00:00:25')
+        } catch { Write-Warn "Could not start $($svc): $($_.Exception.Message)" }
+    }
+    # endregion
+
+    # region Trigger detection + reporting (multiple methods for immediacy)
+    Write-Stage "Triggering scan + report (multiple methods)"
+
+    # Scheduled tasks (Update Orchestrator)
+    $tasks = @(
+        "\Microsoft\Windows\UpdateOrchestrator\Schedule Scan",
+        "\Microsoft\Windows\UpdateOrchestrator\USO_UxBroker_ReadyToReboot", # may not exist
+        "\Microsoft\Windows\WindowsUpdate\Scheduled Start",                 # may not exist
+        "\Microsoft\Windows\WindowsUpdate\Automatic App Update"            # Store app updates
+    )
+    foreach ($t in $tasks) {
+        try {
+            schtasks /Run /TN $t | Out-Null
+            Write-Info "Scheduled task queued: $t"
+        } catch { Write-Warn "Scheduled task $t not found or failed." }
+    }
+
+    # WUA legacy triggers (still useful for WSUS reporting)
+    foreach ($arg in @('/resetauthorization /detectnow','/reportnow')) {
+        try {
+            Write-Info "wuauclt $arg"
+            Start-Process -FilePath "$env:SystemRoot\System32\wuauclt.exe" -ArgumentList $arg -WindowStyle Hidden -ErrorAction SilentlyContinue
+        } catch { Write-Warn "wuauclt $arg failed: $($_.Exception.Message)" }
+    }
+
+    # USO Client triggers (Windows 10/11)
+    $uso = Join-Path $env:SystemRoot "System32\UsoClient.exe"
+    if (Test-Path $uso) {
+        foreach ($arg in @('StartScan','StartDownload','StartInstall')) {
+            try {
+                Write-Info "UsoClient $arg"
+                Start-Process -FilePath $uso -ArgumentList $arg -WindowStyle Hidden -ErrorAction SilentlyContinue
+            } catch { Write-Warn "UsoClient $arg failed: $($_.Exception.Message)" }
+        }
+    } else {
+        Write-Warn "UsoClient.exe not found (older OS?)."
+    }
+    # endregion
+
+    # region COM-based search, download, and install (most reliable, WSUS-aware)
+    Write-Stage "Searching, downloading, and installing updates via COM (WSUS-aware)"
+    $session   = New-Object -ComObject Microsoft.Update.Session
+    $searcher  = $session.CreateUpdateSearcher()
+    $criteria  = "IsInstalled=0 and IsHidden=0"
+    Write-Info "Searching for updates: $criteria"
+    # After the reset, the first scan reads the whole WSUS catalog again, which can take more than the 200
+    # calls to the server Windows allows per scan (0x80244010). What was read is kept, so the next scan goes
+    # on from there.
+    $maxScans = 10
+    $searchRes = $null
+    for ($scan = 1; $null -eq $searchRes; $scan++) {
+        try {
+            $searchRes = $searcher.Search($criteria)
+        } catch {
+            if (('{0:X8}' -f $_.Exception.GetBaseException().HResult) -ne '80244010') { throw }
+            if ($scan -ge $maxScans) {
+                Write-Warn "Still too many calls to WSUS (0x80244010) after $maxScans scans. Run this again with -DeepReset `$false to go on from here. If it never ends, the problem is on the WSUS server: https://support.microsoft.com/help/5121986"
+                throw
+            }
+            Write-Warn "Scan $scan of $maxScans stopped at the limit of calls to WSUS (0x80244010): scanning again from where it stopped"
+            Start-Sleep -Seconds 15
+        }
+    }
+
+    if ($searchRes.Updates.Count -eq 0) {
+        Write-Ok "No updates found."
+    } else {
+        Write-Info ("Found {0} update(s)." -f $searchRes.Updates.Count)
+
+        # Download missing payloads
+        $toDownload = New-Object -ComObject Microsoft.Update.UpdateColl
+        foreach ($u in $searchRes.Updates) {
+            if (-not $u.IsDownloaded) { [void]$toDownload.Add($u) }
+        }
+        if ($toDownload.Count -gt 0) {
+            Write-Info ("Downloading {0} update(s)..." -f $toDownload.Count)
+            $downloader = $session.CreateUpdateDownloader()
+            $downloader.Updates = $toDownload
+            $dlResult = $downloader.Download()
+            Write-Info ("Download Result: {0}" -f $dlResult.ResultCode)
+        } else {
+            Write-Info "All updates already downloaded."
+        }
+
+        # Install all applicable updates (downloaded or ready)
+        $toInstall = New-Object -ComObject Microsoft.Update.UpdateColl
+        foreach ($u in $searchRes.Updates) {
+            if (-not $u.IsInstalled) { [void]$toInstall.Add($u) }
+        }
+
+        if ($toInstall.Count -gt 0) {
+            Write-Info ("Installing {0} update(s)..." -f $toInstall.Count)
+            $installer = $session.CreateUpdateInstaller()
+            $installer.ForceQuiet = $true
+            $installer.Updates = $toInstall
+            $instResult = $installer.Install()
+            Write-Info ("Install Result: {0}" -f $instResult.ResultCode)
+
+            if ($instResult.RebootRequired) {
+                Write-Warn "Reboot is required."
+            } else {
+                Write-Ok "No reboot required."
+            }
+        } else {
+            Write-Ok "Nothing to install."
+        }
+    }
+    # endregion
+
+    # region Force WSUS report again
+    Write-Stage "Forcing WSUS status reporting"
+    try { Start-Process -FilePath "$env:SystemRoot\System32\wuauclt.exe" -ArgumentList '/reportnow' -WindowStyle Hidden -ErrorAction SilentlyContinue } catch {}
+    Start-Sleep -Seconds 5
+    try { Start-Process -FilePath "$env:SystemRoot\System32\wuauclt.exe" -ArgumentList '/detectnow' -WindowStyle Hidden -ErrorAction SilentlyContinue } catch {}
+    # endregion
+
+    # region Summarize and optional reboot
+    Write-Stage "Final status"
+    # Generate WindowsUpdate.log (ETW merge) for modern Windows
+    try {
+        $wuLog = Join-Path $logRoot ("WindowsUpdate_{0:yyyyMMdd_HHmmss}.log" -f (Get-Date))
+        Get-WindowsUpdateLog -LogPath $wuLog -ErrorAction SilentlyContinue | Out-Null
+        Write-Info "WindowsUpdate.log generated: $wuLog"
+    } catch { Write-Warn "Could not generate WindowsUpdate.log (Get-WindowsUpdateLog not available/failed)." }
+
+    # Check reboot required via registry and PendingFileRenameOperations
+    $rebootRequired = $false
+    $pending1 = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired"
+    $pending2 = "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager"
+    if (Test-Path $pending1) { $rebootRequired = $true }
+    try {
+        $pfr = (Get-ItemProperty -Path $pending2 -Name PendingFileRenameOperations -ErrorAction SilentlyContinue)
+        if ($pfr) { $rebootRequired = $true }
+    } catch {}
+
+    if ($rebootRequired -and $ForceReboot) {
+        Write-Warn "Rebooting in 60 seconds to complete update installation..."
+        shutdown.exe /r /t 60 /c "Updates installed—system will reboot to complete installation." /f
+    } elseif ($rebootRequired) {
+        Write-Warn "A reboot is required to complete installation. Reboot when ready."
+    } else {
+        Write-Ok "No reboot pending."
+    }
+    # endregion
+
+    Write-Ok "Completed. Log: $logFile"
+}
+catch {
+    Write-Err "Failed: $($_.Exception.Message)"
+    throw
+}
+finally {
+    Stop-Transcript | Out-Null
+}
