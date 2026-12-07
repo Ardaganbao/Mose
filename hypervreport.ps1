@@ -20,6 +20,9 @@ $ErrorActionPreference = 'Stop'
 $collectHost = {
     param([bool]$IncludeVolumes)
 
+    # So that Get-VM, Get-VMHost... are Hyper-V's, also where VMware's PowerCLI, which has the same names, is installed.
+    Import-Module Hyper-V -ErrorAction SilentlyContinue
+
     $computer = Get-CimInstance -ClassName Win32_ComputerSystem
     $os = Get-CimInstance -ClassName Win32_OperatingSystem
     $bios = Get-CimInstance -ClassName Win32_BIOS
