@@ -31,7 +31,9 @@ function Get-TurnedOffScripts {
 function Save-ScriptState {
     $state = [ordered]@{}
     foreach ($item in $list.Items) {
-        $state[$item.Text] = $item.Checked
+        if ($item.Tag -ne "Tool") {
+            $state[$item.Text] = $item.Checked
+        }
     }
 
     $state | ConvertTo-Json | Set-Content -Path $StatePath -Encoding utf8
@@ -49,7 +51,20 @@ function Import-ScriptList {
         $item.SubItems.Add("") | Out-Null
         $item.SubItems.Add("") | Out-Null
         $item.Checked = $turnedOff -notcontains $name
+        $item.Group = $list.Groups["Scripts"]
         $list.Items.Add($item) | Out-Null
+    }
+
+    # Tools only run when started from this window, never with Start.ps1: they stay unchecked.
+    if ($config.PSObject.Properties["Tools"]) {
+        foreach ($name in $config.Tools) {
+            $item = New-Object System.Windows.Forms.ListViewItem($name)
+            $item.SubItems.Add("") | Out-Null
+            $item.SubItems.Add("") | Out-Null
+            $item.Tag = "Tool"
+            $item.Group = $list.Groups["Tools"]
+            $list.Items.Add($item) | Out-Null
+        }
     }
 
     $script:Loading = $false
@@ -202,6 +217,8 @@ $list.FullRowSelect = $true
 $list.HideSelection = $false
 $list.Dock = "Top"
 $list.Height = 200
+$list.Groups.Add("Scripts", "Reports: run with Start.ps1 when checked") | Out-Null
+$list.Groups.Add("Tools", "Tools: run only when started here") | Out-Null
 $list.Columns.Add("Script (checked = runs with Start.ps1)", 320) | Out-Null
 $list.Columns.Add("Status", 200) | Out-Null
 $list.Columns.Add("Last run", 180) | Out-Null
@@ -224,6 +241,14 @@ function Start-ScriptItem {
     param(
         [object]$Item
     )
+
+    # A tool changes this computer, and a double-click is enough to start it.
+    if ($Item.Tag -eq "Tool") {
+        $answer = [System.Windows.Forms.MessageBox]::Show("Run $($Item.Text) on this computer now?", "Script Manager", "YesNo", "Warning", "Button2")
+        if ($answer -ne "Yes") {
+            return
+        }
+    }
 
     Add-Job -Label $Item.Text -Path (Join-Path $PSScriptRoot $Item.Text) -Item $Item
 }
@@ -275,6 +300,14 @@ Add-Button "Clear output" {
     $script:Log = ""
     Show-Output ""
 }
+
+# A tool can't be checked, also not by the double-click that runs it.
+$list.Add_ItemCheck({
+    param($eventSource, $check)
+    if (-not $script:Loading -and $list.Items[$check.Index].Tag -eq "Tool") {
+        $check.NewValue = [System.Windows.Forms.CheckState]::Unchecked
+    }
+})
 
 $list.Add_ItemChecked({
     if (-not $script:Loading) {

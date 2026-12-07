@@ -12,7 +12,9 @@
         "LayoutWindow.ps1",
         "Report.ps1",
         "Renew-CommvaultToken.ps1",
-        "latest-versions.json"
+        "latest-versions.json",
+        "Force-Online-WU.ps1",
+        "Force-WSUS-Client.ps1"
     ],
     "Modules": [
         "IDRAC.ps1",
@@ -41,5 +43,9 @@
     ],
     "Scripts": [
         "Report.ps1"
+    ],
+    "Tools": [
+        "Force-Online-WU.ps1",
+        "Force-WSUS-Client.ps1"
     ]
 }
