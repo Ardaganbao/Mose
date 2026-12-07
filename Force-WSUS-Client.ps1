@@ -60,6 +60,15 @@ function Write-Warn($msg)  { Write-Host "[!] $msg" -ForegroundColor Yellow }
 function Write-Ok($msg)    { Write-Host "[✓] $msg" -ForegroundColor Green }
 function Write-Err($msg)   { Write-Host "[✗] $msg" -ForegroundColor Red }
 
+# Starts a scheduled task of Windows Update. Some are missing, or can't be started by hand, depending on the
+# version of Windows: the scan doesn't need them, so the error of schtasks is not shown.
+function Start-UpdateTask($name) {
+    $ErrorActionPreference = 'SilentlyContinue'
+    schtasks.exe /Run /TN $name 2>&1 | Out-Null
+    if ($LASTEXITCODE -eq 0) { Write-Info "Scheduled task started: $name" }
+    else { Write-Info "Scheduled task not available on this Windows, skipped: $name" }
+}
+
 
 Assert-Admin
 $ErrorActionPreference = 'Stop'
@@ -175,12 +184,7 @@ try {
         "\Microsoft\Windows\WindowsUpdate\Scheduled Start",                 # may not exist
         "\Microsoft\Windows\WindowsUpdate\Automatic App Update"            # Store app updates
     )
-    foreach ($t in $tasks) {
-        try {
-            schtasks /Run /TN $t | Out-Null
-            Write-Info "Scheduled task queued: $t"
-        } catch { Write-Warn "Scheduled task $t not found or failed." }
-    }
+    foreach ($t in $tasks) { Start-UpdateTask $t }
 
     # WUA legacy triggers (still useful for WSUS reporting)
     foreach ($arg in @('/resetauthorization /detectnow','/reportnow')) {
