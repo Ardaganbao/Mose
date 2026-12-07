@@ -80,6 +80,20 @@ function Get-ShortOsName {
   return ($Name -replace '^Microsoft\s+', '' -replace '\s*\((32|64)-bit\)', '').Trim()
 }
 
+# $Part in % of $Whole; n/a when that is 0, as for a datastore that is not accessible, a guest disk
+# without a size or a disconnected host, which must not stop the report.
+function Get-Percent {
+  param(
+    $Part,
+    $Whole
+  )
+
+  if (-not $Whole) {
+    return 'n/a'
+  }
+  return [Math]::Round($Part * 100 / $Whole)
+}
+
 #Set-PowerCLIConfiguration -Scope User -ParticipateInCEIP $true
 $connected = $false
 try {
@@ -147,7 +161,7 @@ foreach ($esxi in $hostList) {
   $Body += "|---------------------|-------------------------------------------------------|`n"
   $Body += "| Manufacturer        | $($esxi.Manufacturer )                                                    |`n"
   $Body += "| Model               | $($esxi.Model )                                 |`n"
-  $Body += "| CPU                 | $($object.CpuCores ) ( $($object.CpuCores/$object.CpuSockets) x $($object.CpuSockets) )  CPUs  x $( $esxi.ProcessorType ) |`n"
+  $Body += "| CPU                 | $($object.CpuCores ) ( $(if ($object.CpuSockets) { $object.CpuCores/$object.CpuSockets } else { 'n/a' }) x $($object.CpuSockets) )  CPUs  x $( $esxi.ProcessorType ) |`n"
   $Body += "| Memory              | $( ([Math]::Round($esxi.MemoryTotalGB, 0)))  GB                                              |`n"
   $Body += "| Networking          | $($esxi.name )                            |`n"
   $Body += "| Overall  Status     |  $($info.OverallStatus)                                                      |`n"
@@ -180,8 +194,8 @@ foreach ($esxi in $hostList) {
     Product = 'ESXi'; ProductVersion = "$($esxi.Version)"; Build = "$($esxi.Build)"; Server = $server
   }
 
-  $object | Add-Member -type NoteProperty -name "CPU usage %" -value ([Math]::Round($esxi.CpuUsageMhz * 100 / $esxi.CpuTotalMhz))
-  $object | Add-Member -type NoteProperty -name "Memory usage %" -value ([Math]::Round($esxi.MemoryUsageGB * 100 / $esxi.MemoryTotalGB))
+  $object | Add-Member -type NoteProperty -name "CPU usage %" -value (Get-Percent $esxi.CpuUsageMhz $esxi.CpuTotalMhz)
+  $object | Add-Member -type NoteProperty -name "Memory usage %" -value (Get-Percent $esxi.MemoryUsageGB $esxi.MemoryTotalGB)
     
   $hostListMD += "|$($esxi.ExtensionData.summary.config.name )|$( $object.Model )|$( $object.CpuMhz )|$($object.CpuCores)|$($object."CPU usage %" )|$([Math]::Round($esxi.MemoryUsageGB) )|$($object."Memory usage %" )|`n"
 
@@ -204,6 +218,9 @@ $datastoreListMD += "|------------|-------------|--------------|----------------
 $datastoreGraphL1 = "| Disk % |"
 $datastoreGraphL2 = "|--------|"
 $datastoreGraphL3 = "| Free   |"
+$datastoreGraphCount = 0
+# Those without any capacity: in the table with a warning, not in the graph.
+$datastoresNoCapacity = @()
 $datastoreIndex = 0
 foreach ($datastore in $datastoreList) {
   $datastoreIndex++
@@ -214,14 +231,22 @@ foreach ($datastore in $datastoreList) {
     $provisionGB += $VM.ProvisionedSpaceGB 
 
   }
-  $datastoreListMD += "| $( $datastore.Name ) | $( ($datastore|get-vm).count  )         |  $( $datastore.CapacityMB )      |  $( [Math]::Round($provisionGB,2)  )         |  $( $datastore.CapacityMB- $datastore.FreeSpaceMB )    |  $($datastore.FreeSpaceMB  )   |  $( [Math]::Round($datastore.FreeSpaceMB*100/$datastore.CapacityMB)  )     |`n"
- 
+  $datastoreListMD += "| $( $datastore.Name ) | $( ($datastore|get-vm).count  )         |  $( $datastore.CapacityMB )      |  $( [Math]::Round($provisionGB,2)  )         |  $( $datastore.CapacityMB- $datastore.FreeSpaceMB )    |  $($datastore.FreeSpaceMB  )   |  $( Get-Percent $datastore.FreeSpaceMB $datastore.CapacityMB )     |`n"
+
+  if (-not $datastore.CapacityMB) {
+    $datastoresNoCapacity += "$($datastore.Name)"
+    continue
+  }
+  $datastoreGraphCount++
   $datastoreGraphL1 += " $( $datastore.Name ) |"
   $datastoreGraphL2 += "------------|"
-  $datastoreGraphL3 += "  $( [Math]::Round($datastore.FreeSpaceMB*100/$datastore.CapacityMB))        |"
+  $datastoreGraphL3 += "  $( Get-Percent $datastore.FreeSpaceMB $datastore.CapacityMB )        |"
+}
+if ($datastoresNoCapacity.Count -gt 0) {
+  $datastoreListMD += "`n- :warning: No capacity reported, probably not accessible: $($datastoresNoCapacity -join ', ')`n"
 }
 $Volbarstacked = ""
-if ($datastoreIndex -gt 0) {
+if ($datastoreGraphCount -gt 0) {
   $Volbarstacked = "``````Volbarstacked`n$datastoreGraphL1`n$datastoreGraphL2`n$datastoreGraphL3`n```````n`n"
 }
 Write-Progress -Id 12 -ParentId 10 -Activity 'Collecting datastores' -Completed
@@ -289,13 +314,15 @@ foreach ($vInfo in $vInfoList) {
   $vPartitionList = $extra.Disks
   foreach ($vPartition in $vPartitionList) { 
   
-    $vPartitionListMD += "| $( $vInfo.Name   ) $( $vPartition.Path   )   |$(  [Math]::Round( $vPartition.CapacityGB   )) | $([Math]::Round(  $vPartition.FreeSpaceGB   )) | $( [Math]::Round(($vPartition.FreeSpaceGB*100 / $vPartition.CapacityGB ) ) ) |`n"
- 
-  
+    $vPartitionListMD += "| $( $vInfo.Name   ) $( $vPartition.Path   )   |$(  [Math]::Round( $vPartition.CapacityGB   )) | $([Math]::Round(  $vPartition.FreeSpaceGB   )) | $( Get-Percent $vPartition.FreeSpaceGB $vPartition.CapacityGB ) |`n"
 
+    # Not in the graph without a size.
+    if (-not $vPartition.CapacityGB) {
+      continue
+    }
     $VolbarstackedL1 += "$( $vInfo.Name   ) $( $vPartition.Path   )  |"
     $VolbarstackedL2 += "--------|"
-    $VolbarstackedL3 += "  $( [Math]::Round(($vPartition.FreeSpaceGB*100 / $vPartition.CapacityGB ) ) )       |"
+    $VolbarstackedL3 += "  $( Get-Percent $vPartition.FreeSpaceGB $vPartition.CapacityGB )       |"
 
   }
 }

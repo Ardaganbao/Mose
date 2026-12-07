@@ -786,10 +786,18 @@ function Get-MoseErrorLocation {
     )
 
     $info = $ErrorRecord.InvocationInfo
-    if (-not $info -or -not $info.ScriptName) {
-        return ''
+    if ($info -and $info.ScriptName) {
+        return "$(Split-Path -Leaf $info.ScriptName) line $($info.ScriptLineNumber)"
     }
-    return "$(Split-Path -Leaf $info.ScriptName) line $($info.ScriptLineNumber)"
+    # An error of a module's own statement (a division by zero...) has the position of the job that runs it, which
+    # is in no file: the first script of the call stack ("at <ScriptBlock>, C:\...\iloreport.ps1: line 835",
+    # in the language of Windows).
+    foreach ($call in @("$($ErrorRecord.ScriptStackTrace)" -split '\r?\n')) {
+        if ($call -match ', (?<Path>.+\.psm?1)\s*:\s*\S+\s+(?<Line>\d+)\s*$') {
+            return "$(Split-Path -Leaf $Matches['Path']) line $($Matches['Line'])"
+        }
+    }
+    return ''
 }
 
 # For -DebugLog: the error, the statement that failed and the calls that led to it, as lines.
