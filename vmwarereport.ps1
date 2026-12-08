@@ -10,13 +10,14 @@ $root = "C:\Temp"
 $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($pass)
 $pass = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
  
-if ((Get-Command -Module *vmware*).Count -eq 0) {
+# PowerCLI, by its module with all the commands used here: an install that stopped halfway leaves others.
+if (-not (Get-Module -ListAvailable -Name VMware.VimAutomation.Core)) {
+  Write-Host "Installing VMware PowerCLI on this computer, which takes a few minutes..."
   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 
   Install-Module PowerShellGet -RequiredVersion 2.2.4 -SkipPublisherCheck -Force
 
   # AllowClobber: the Hyper-V module, when this computer has it, has commands of the same names (Get-VM...).
   Install-Module -Name VMware.PowerCLI -Scope CurrentUser -Force -AllowClobber
-  Import-Module VMware.PowerCLI
 }
 # So that those names are VMware's here, whichever module PowerShell would find first.
 Import-Module VMware.VimAutomation.Core
