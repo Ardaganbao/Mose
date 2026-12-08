@@ -11,7 +11,12 @@ param(
     # The other way round, in the developer's clone: copy the installed skills back into skills\ here,
     # e.g. after changing a skill in Claude, so the change can be committed and reach the other computers.
     [Parameter()]
-    [switch]$Collect
+    [switch]$Collect,
+
+    # Also open the claude.ai Skills page and the folder of the packages, to upload them there
+    # (.\Start.ps1 -Skills does). The packages are written in any case.
+    [Parameter()]
+    [switch]$OpenUpload
 )
 
 $ErrorActionPreference = "Stop"
@@ -19,6 +24,13 @@ Set-StrictMode -Version Latest
 
 # The skills as they are in the repository, one folder per skill (its SKILL.md and the files it reads).
 $Source = Join-Path $PSScriptRoot "skills"
+
+# The packages to upload to claude.ai, one .zip per skill: the Claude app's chats and Cowork read the
+# skills of the claude.ai account, not the folder above, which only Claude Code and local sessions read.
+$UploadFolder = Join-Path $PSScriptRoot "skills-upload"
+$UploadPage = "https://claude.ai/customize/skills"
+# claude.ai refuses a skill whose description is longer.
+$MaxDescription = 200
 
 # A replaced copy is kept here, outside the skills folder: Claude would read a copy left inside it
 # as a second skill with the same name.
@@ -200,3 +212,65 @@ foreach ($skill in $skills) {
 }
 
 Write-Host "Claude reads the skills when a new session starts." -ForegroundColor DarkGray
+
+# The description in a SKILL.md's header, or $null.
+function Get-SkillDescription {
+    param([string]$Folder)
+
+    $text = [System.IO.File]::ReadAllText((Join-Path $Folder "SKILL.md"))
+    if ($text -match '(?s)^\uFEFF?---\r?\n(?<header>.*?)\r?\n---' -and $Matches['header'] -match '(?m)^description:\s*(?<text>.*?)\s*$') {
+        return $Matches['text'].Trim('"', "'")
+    }
+    return $null
+}
+
+# A skill as claude.ai takes it: a .zip with the skill's folder at its top level (<skill>/SKILL.md),
+# with / between folders (Compress-Archive of Windows PowerShell writes \, which other systems misread).
+function New-SkillPackage {
+    param([string]$Skill)
+
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+    $folder = Join-Path $Source $Skill
+    $zipPath = Join-Path $UploadFolder "$Skill.zip"
+    if (Test-Path -LiteralPath $zipPath) {
+        Remove-Item -LiteralPath $zipPath -Force
+    }
+    $zip = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($path in ((Get-SkillFiles -Folder $folder).Keys | Sort-Object)) {
+            $entry = "$Skill/" + ($path -replace '\\', '/')
+            [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $folder $path), $entry)
+        }
+    }
+    finally {
+        $zip.Dispose()
+    }
+    return $zipPath
+}
+
+New-Item -ItemType Directory -Path $UploadFolder -Force | Out-Null
+$packages = @()
+foreach ($skill in $skills) {
+    $description = Get-SkillDescription -Folder (Join-Path $Source $skill)
+    if (-not $description) {
+        Write-Warning "${skill}: its SKILL.md has no description, which claude.ai requires. Not packaged."
+        continue
+    }
+    if ($description.Length -gt $MaxDescription) {
+        Write-Warning "${skill}: its description has $($description.Length) characters; claude.ai takes $MaxDescription at most. Not packaged: shorten it in skills\$skill\SKILL.md."
+        continue
+    }
+    $packages += New-SkillPackage -Skill $skill
+}
+
+if ($packages.Count -gt 0) {
+    Write-Host ""
+    Write-Host "For the Claude app (chats, Cowork) and claude.ai, upload the package to your account:" -ForegroundColor Cyan
+    $packages | ForEach-Object { Write-Host "  $_" }
+    Write-Host "  at $UploadPage (Upload skill, or the ... menu of the skill to replace it with a new version)." -ForegroundColor DarkGray
+    Write-Host "  Claude Code signed in with the same account gets it too. Upload it again after each change of the skill." -ForegroundColor DarkGray
+    if ($OpenUpload) {
+        Start-Process -FilePath "explorer.exe" -ArgumentList "/select,`"$($packages[0])`""
+        Start-Process -FilePath $UploadPage
+    }
+}

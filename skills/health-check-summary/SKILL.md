@@ -1,11 +1,15 @@
 ---
 name: health-check-summary
-description: Write the executive summary of a recurring client health check (VMware / ESXi, HPE iLO or Dell iDRAC hardware, StorMagic / vSAN, Synology NAS, Veeam backup, backup copy, SureBackup, replication, Commvault / M365 cloud backup, licences, VM disk space) by comparing today's report with the previous one. It always uses the same fixed structure with 🟢🟠🔴 health statuses, includes an Action Follow-up table (mose-actions block for the report plugin) carried over from one report to the next, and keeps a health history per client. Use it whenever the user gives a health check, backup health check, maintenance or intervention report (PDF or Markdown) and asks for a summary, executive summary, status, "what changed since last time" or a comparison with a previous report, even if they don't say "summary" or name this skill.
+description: Use when given a client health check or maintenance report (VMware, iLO/iDRAC, NAS, Veeam, Commvault) to write its executive summary, compared with the previous report, with an Action Follow-up.
 ---
 
 # Health check summary
 
 Turn today's health check report, plus the previous one, into an executive summary with **the same structure every time**, and store each area's health so the next report can be compared.
+
+## When to use
+
+The description above is short because claude.ai allows 200 characters. In full: write the executive summary of a recurring client health check (VMware / ESXi, HPE iLO or Dell iDRAC hardware, StorMagic / vSAN, Synology NAS, Veeam backup, backup copy, SureBackup, replication, Commvault / M365 cloud backup, licences, VM disk space) by comparing today's report with the previous one. It always uses the same fixed structure with 🟢🟠🔴 health statuses, includes an Action Follow-up table (mose-actions block for the report plugin) carried over from one report to the next, and keeps a health history per client. Use it whenever the user gives a health check, backup health check, maintenance or intervention report (PDF or Markdown) and asks for a summary, executive summary, status, "what changed since last time" or a comparison with a previous report, even if they don't say "summary" or name this skill.
 
 ## Why the rules below exist
 

@@ -674,7 +674,7 @@ if ($Keeper) {
 }
 
 if ($Skills) {
-    & (Join-Path $PSScriptRoot "Install-Skills.ps1")
+    & (Join-Path $PSScriptRoot "Install-Skills.ps1") -OpenUpload
     return
 }
 

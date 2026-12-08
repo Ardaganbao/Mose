@@ -17,6 +17,9 @@ Renew-CommvaultToken.log
 # Reports contain client data and stay on the computer that made them.
 *_Report_*.md
 *_Report_*.rtf
+
+# The skill packages Install-Skills.ps1 writes for claude.ai, made from skills\.
+skills-upload/
 CommvaultReport_*.md
 
 # Debug logs of Report.ps1 -DebugLog and iloreport.ps1 -StorageDebugPath name the client's servers too.

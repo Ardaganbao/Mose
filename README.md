@@ -325,6 +325,8 @@ cd $HOME\Mose
 
 It downloads `Install-Skills.ps1` and `skills\` the first time, then copies each skill to `$HOME\.claude\skills\<skill>`. From then on, every run of Start.ps1 keeps them up to date and installs a newer version as soon as it downloads one. A skill changed on the computer is not lost: its copy goes to `$HOME\.claude\skills-backup\<skill>_<date>` before it is replaced. Claude reads the skills when a new session starts. The client computers never get them: only `-Skills` downloads them.
 
+`$HOME\.claude\skills` is read by Claude Code and local sessions only. The Claude app's chats and Cowork read the skills of your claude.ai account, so `Install-Skills.ps1` also writes `skills-upload\<skill>.zip` (the skill's folder at the top of the zip, as claude.ai wants it), and `-Skills` opens that folder and https://claude.ai/customize/skills: upload the zip there, or replace the skill already there with the new version. Upload it again after each change of the skill; Claude Code signed in with the same account gets it too. claude.ai refuses a description over 200 characters, so a skill whose description is longer is not packaged and a warning says so.
+
 To change a skill, change it in Claude (or in `$HOME\.claude\skills`), then in the developer's clone copy it back and commit it:
 
 ```powershell
