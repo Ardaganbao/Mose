@@ -74,13 +74,16 @@ $collect = {
     }
     catch { $pendingError = "$($_.Exception.Message)" }
 
-    # Pending reboot: the usual three signals.
-    $pendingReboot = $false
-    if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') { $pendingReboot = $true }
-    if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') { $pendingReboot = $true }
+    # Pending reboot: when Windows itself waits for one, after updates. Files that a program wants replaced at
+    # the next restart (PendingFileRenameOperations) are only mentioned: browsers, antivirus and printer
+    # drivers often leave some again right after a restart.
+    $rebootReasons = @()
+    if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') { $rebootReasons += 'Windows components' }
+    if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') { $rebootReasons += 'Windows Update' }
+    $pendingFiles = $false
     try {
         $pfr = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name PendingFileRenameOperations -ErrorAction Stop).PendingFileRenameOperations
-        if ($pfr) { $pendingReboot = $true }
+        if ($pfr) { $pendingFiles = $true }
     }
     catch {}
 
@@ -213,7 +216,8 @@ $collect = {
         HotfixTotal = $hotfixes.Count
         PendingUpdates = @($pendingUpdates)
         PendingUpdateError = $pendingError
-        PendingReboot = $pendingReboot
+        RebootReasons = @($rebootReasons)
+        PendingFiles = $pendingFiles
         Disks = @($disks)
         Defender = $defender
         AvProducts = @($avProducts)
@@ -302,7 +306,9 @@ $lines.Add("")
 $lastKb = if ($data.LastHotfixId) { "$($data.LastHotfixId) ($(Format-LocalDate $data.LastHotfixDate))" } else { 'none recorded' }
 $lines.Add("- **Last update installed:** $lastKb")
 $lines.Add("- **Installed in the last $($data.RecentUpdateDays) days:** $($data.RecentUpdateCount)")
-$rebootPill = if ($data.PendingReboot) { ':yellow_circle: yes' } else { ':green_circle: no' }
+$rebootPill = if (@($data.RebootReasons).Count -gt 0) { ":yellow_circle: yes ($(@($data.RebootReasons) -join ', '))" }
+elseif ($data.PendingFiles) { ':green_circle: no (a program has files to replace at the next restart)' }
+else { ':green_circle: no' }
 $lines.Add("- **Reboot pending:** $rebootPill")
 if ($null -ne $data.PendingUpdateError) {
     $lines.Add("- **Pending updates:** could not be read ($($data.PendingUpdateError))")
