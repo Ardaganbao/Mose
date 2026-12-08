@@ -10,6 +10,9 @@ param(
     [Parameter(HelpMessage = 'Also write a debug log: the script line where each failed server stopped, with the call stack.')]
     [switch]$DebugLog,
 
+    [Parameter(HelpMessage = 'Also write the report as RTF (Word, LibreOffice, Outlook), next to the Markdown file.')]
+    [switch]$OutRTF,
+
     [Parameter(HelpMessage = 'Number of servers collected at the same time, each in a PowerShell process of its own (1: one after the other).')]
     [ValidateRange(1, 16)]
     [int]$ThrottleLimit = 4,
@@ -51,6 +54,8 @@ param(
 # then a summary. It contains the client's server names and addresses, so git ignores it like the report.
 # -MultiClientMode first asks which client vault to report on, of a computer with several clients
 # (see Select-MoseClientVault in helper.ps1).
+# -OutRTF also writes the report as <same name>.rtf with ConvertTo-Rtf.ps1 (no Word needed) and opens it
+# in the program that opens .rtf files. Alone, that script converts a report already made or edited.
 
 $ErrorActionPreference = 'Stop'
 # Start.ps1 hides progress bars to download faster; the modules show theirs.
@@ -2405,8 +2410,30 @@ try {
         Write-Host "$failedCount server(s) failed. To see where, with the call stack: .\Start.ps1 -DebugLog" -ForegroundColor Yellow
     }
 
+    # The RTF copy: when it fails, the Markdown report is still there, so a warning is enough.
+    $rtfPath = $null
+    if ($OutRTF) {
+        try {
+            $rtfPath = & (Join-Path $PSScriptRoot 'ConvertTo-Rtf.ps1') -Path $outputPath | Select-Object -Last 1
+            Write-Host "RTF copy written to $rtfPath" -ForegroundColor Green
+        }
+        catch {
+            $location = Get-MoseErrorLocation $_
+            Write-Warning "The RTF copy failed$(if ($location) { " at $location" }): $($_.Exception.Message). The Markdown report is written. To try again: .\ConvertTo-Rtf.ps1 `"$outputPath`""
+        }
+    }
+
     if (-not $NoOpen) {
         Start-Process -FilePath 'notepad.exe' -ArgumentList "`"$outputPath`""
+        if ($rtfPath) {
+            # The program that opens .rtf files (Word, WordPad, LibreOffice...); none is not an error.
+            try {
+                Start-Process -FilePath $rtfPath
+            }
+            catch {
+                Write-Host "No program opens .rtf files here; the file is at $rtfPath" -ForegroundColor Yellow
+            }
+        }
     }
 
     $reportText

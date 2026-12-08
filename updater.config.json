@@ -11,6 +11,7 @@
         "Configure.ps1",
         "LayoutWindow.ps1",
         "Report.ps1",
+        "ConvertTo-Rtf.ps1",
         "Renew-CommvaultToken.ps1",
         "latest-versions.json",
         "Force-Online-WU.ps1",

@@ -46,6 +46,11 @@ param(
     [Parameter()]
     [switch]$DebugLog,
 
+    # Also write the report as RTF (Word, LibreOffice, Outlook) next to the Markdown file, and open it.
+    # Works with -DryRun, -DebugLog, -Only, -Choose and -MultiClientMode.
+    [Parameter()]
+    [switch]$OutRTF,
+
     # A partial report: only the servers whose module or name contains one of these words, e.g. -Only veeam,sql.
     # The modules: iLO, iDRAC, BMC, NAS, StorMagic, VMware, HyperV, Veeam (both Veeam modules), VeeamApi,
     # Commvault (Cloud and on-premises), CommvaultCloud, CommvaultOnPrem, SQL; or a server name or IP address.
@@ -124,7 +129,11 @@ if ($WsusServer -and -not $ForceWSUSWU) {
 }
 if ($MultiClientMode -and ($Gui -or $Keeper -or $Skills -or $ForceOnlineWU -or $ForceWSUSWU -or $CleanWUBackup -or $UpdateOnly)) {
     $with = @('Gui', 'Keeper', 'Skills', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'UpdateOnly' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" }) -join ', '
-    throw "-MultiClientMode goes with the report (alone, or with -DryRun, -DebugLog, -Only or -Choose) and with -Configure, not with $with."
+    throw "-MultiClientMode goes with the report (alone, or with -DryRun, -DebugLog, -Only, -Choose or -OutRTF) and with -Configure, not with $with."
+}
+if ($OutRTF -and ($Gui -or $Keeper -or $Skills -or $ForceOnlineWU -or $ForceWSUSWU -or $CleanWUBackup -or $UpdateOnly -or $Configure)) {
+    $with = @('Gui', 'Keeper', 'Skills', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'UpdateOnly', 'Configure' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" }) -join ', '
+    throw "-OutRTF goes with the report (alone, or with -DryRun, -DebugLog, -Only, -Choose or -MultiClientMode), not with $with."
 }
 
 # GitHub requires TLS 1.2; Windows PowerShell 5.1 may not enable it by default. SystemDefault (0, the
@@ -368,6 +377,7 @@ elseif (-not $Quiet) {
     Write-Host "                           iLO, iDRAC, BMC, NAS, StorMagic, VMware, HyperV, Veeam, VeeamApi," -ForegroundColor DarkGray
     Write-Host "                           Commvault, CommvaultCloud, CommvaultOnPrem, SQL, or a server name (Tab completes)" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -Choose      Pick the servers of the report from a list" -ForegroundColor DarkGray
+    Write-Host "  .\Start.ps1 -OutRTF      Also write the report as RTF, for Word (with the options above too)" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -MultiClientMode  Several clients here: pick a client vault (or create an empty one)," -ForegroundColor DarkGray
     Write-Host "                           then its report; with -Configure, its configuration" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -Keeper      Import or export Keeper entries over its API" -ForegroundColor DarkGray
@@ -695,6 +705,10 @@ if ($Choose) {
 # Runs the report of the client vault picked, even when the report is turned off in the Script Manager.
 if ($MultiClientMode) {
     $reportParameters.MultiClientMode = $true
+}
+# The report also as RTF, next to the Markdown file.
+if ($OutRTF) {
+    $reportParameters.OutRTF = $true
 }
 
 if ($DryRun) {
