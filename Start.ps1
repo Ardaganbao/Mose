@@ -79,7 +79,8 @@ param(
 
     # Install or update the Claude skills of the repository (skills\, Install-Skills.ps1) in this Windows
     # user's Claude folder after updating, instead of the report. They are downloaded the first time, then
-    # kept up to date and installed again by every run that downloads a newer version.
+    # kept up to date and installed again by every run that downloads a newer version. Also connects Claude
+    # Code to the report site, so Claude reads the reports there (asks for the WordPress sign-in when needed).
     [Parameter()]
     [switch]$Skills,
 
@@ -382,7 +383,8 @@ elseif (-not $Quiet) {
     Write-Host "                           then its report; with -Configure, its configuration" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -Keeper      Import or export Keeper entries over its API" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -Keeper -Gui The same in a window" -ForegroundColor DarkGray
-    Write-Host "  .\Start.ps1 -Skills      Install or update the Claude skills (health-check summary)" -ForegroundColor DarkGray
+    Write-Host "  .\Start.ps1 -Skills      Install or update the Claude skills (health-check summary) and connect" -ForegroundColor DarkGray
+    Write-Host "                           Claude Code to the report site (asks for the WordPress sign-in when needed)" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -ForceOnlineWU  As administrator: switch this computer to Microsoft's updates and install them" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -ForceWSUSWU -WsusServer wsus01  As administrator: the same from a WSUS server" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -CleanWUBackup  As administrator: delete the Windows Update backups those two leave" -ForegroundColor DarkGray
@@ -674,7 +676,7 @@ if ($Keeper) {
 }
 
 if ($Skills) {
-    & (Join-Path $PSScriptRoot "Install-Skills.ps1") -OpenUpload
+    & (Join-Path $PSScriptRoot "Install-Skills.ps1") -OpenUpload -ReportSite
     return
 }
 

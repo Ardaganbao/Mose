@@ -27,8 +27,8 @@ The user had a Copilot prompt for this whose output structure changed from run t
 
 | Input | Required | Notes |
 |---|---|---|
-| Today's report | Yes | PDF or Markdown. Ask for it if it's missing. |
-| Previous report | Strongly recommended | Same client. If not given, use the latest date in the history file and say so in *Compared with*. If neither exists, set *Compared with* to "no previous report provided" and use "—" for every previous value. |
+| Today's report | Yes | PDF, Markdown, or a link to the report site (`https://gi.grassone.be/?report=<slug>`), read through the `mose-reports` MCP server (step 1). Ask for it if it's missing. |
+| Previous report | Strongly recommended | Same client. When today's report is on the report site and the previous one isn't given, look for it there with `ardareport/list-reports` (step 1). If not given, use the latest date in the history file and say so in *Compared with*. If neither exists, set *Compared with* to "no previous report provided" and use "—" for every previous value. |
 | Client name and report date | From the report cover / title | Ask only if the reports don't show them. |
 | Actions performed, notes | Optional | Take them from the user's message or from an "Actions performed" section of today's report. |
 | Previous action follow-up | Automatic | Read from the client's history folder (`action-followup.md`), or from the previous report or the user's message. See `references/action-followup.md`. |
@@ -36,6 +36,10 @@ The user had a Copilot prompt for this whose output structure changed from run t
 ## Workflow
 
 ### 1. Read the reports
+- **Link to the report site** (`https://gi.grassone.be/?report=<slug>`): the reports are private posts, so the page shows nothing without a WordPress login. Read it through the `mose-reports` MCP server instead (set up by `.\Start.ps1 -Skills`). Its tool `mcp-adapter-execute-ability` runs the site's abilities, with `ability_name` and `parameters`:
+  - `ardareport/get-report` with `{"slug": "<slug>", "format": "markdown"}`: the report as written. Use `"format": "text"` (the page as shown, blocks filled in, tables as tab-separated rows) when the Markdown has blocks whose values you can't read in it.
+  - `ardareport/list-reports`, newest first, e.g. with `{"client": "<client>"}`: to find the previous report of the same client, the one before today's, then read it with `ardareport/get-report`.
+  - If the `mose-reports` tools aren't there, say that the report site isn't connected on this computer (`.\Start.ps1 -Skills`, then a new session) and ask for the report as a file. Don't open the page in a browser.
 - Markdown or text: read the file directly.
 - PDF: extract the text with `pdftotext -layout "<file>.pdf" "<scratchpad>/<name>.txt"` (it comes with Git for Windows and runs in the Bash tool), then read the whole text file. If a table comes out scrambled, also try without `-layout`. Never open a PDF in Edge or Chrome.
 - PDF tables often lose their alignment: a value can end up next to the wrong VM or the wrong column. Only use a value if you can tie it to its item with confidence. Otherwise it is "Unclear".

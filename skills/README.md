@@ -30,6 +30,8 @@ health-check-summary: installed in C:\Users\<user>\.claude\skills\health-check-s
 Claude reads the skills when a new session starts.
 ```
 
+Then it connects Claude Code to the report site, so `health-check-summary` can read a report from its link (`https://gi.grassone.be/?report=<slug>`): the first time, it asks for the WordPress user name and an application password of an Administrator or Editor, checks them on the site and registers the site's MCP server `mose-reports` for this Windows user. How and where the sign-in is kept: [Claude skills](../README.md#claude-skills) in the main README.
+
 **Check it worked:** start a new Claude session and ask it which skills it has, or give it a health check report and ask for the executive summary. The folder `$HOME\.claude\skills\health-check-summary` must contain `SKILL.md`, `assets\summary-template.md`, `references\health-rules.md` and `references\action-followup.md`.
 
 The client computers never get the skills: only `-Skills` downloads them, and the normal runs download them only where `Install-Skills.ps1` is already present.
@@ -87,5 +89,6 @@ To remove a file, delete it from `skills\` and from `updater.config.json`. `Inst
 | `-Name` | every skill of `skills\` | Only these skills, by folder name, e.g. `-Name health-check-summary`. |
 | `-Destination` | `$HOME\.claude\skills` | Where to install them. |
 | `-Collect` | | The other way round: copy the installed skills from `-Destination` back into `skills\`, to commit them. |
+| `-ReportSite` | | Also connect Claude Code to the report site (`.\Start.ps1 -Skills` passes it): asks for the WordPress sign-in when none is stored, or whether to keep the stored one, registers the `mose-reports` MCP server in `$HOME\.claude.json` and checks the sign-in. |
 
 It runs on Windows PowerShell 5.1 and PowerShell 7, copies only the files that changed, and removes from the installed skill the files that `skills\` no longer has.
