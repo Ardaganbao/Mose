@@ -131,6 +131,12 @@ param(
     [Parameter()]
     [switch]$CleanWinSxS,
 
+    # Install winget (the Windows Package Manager), or update it to its latest version from GitHub
+    # (Install-Winget.ps1), after updating, instead of the report. As administrator, for every user of the
+    # computer; otherwise for this Windows user only.
+    [Parameter()]
+    [switch]$InstallWinget,
+
     # Run the IT audit of a client (Audit.ps1) after updating, instead of the report. The audit scripts
     # are downloaded the first time. The audit opens in a window by default; -Console runs it in the terminal.
     [Parameter()]
@@ -195,7 +201,7 @@ param(
 )
 
 # Before the update, so that nothing runs for a mistake.
-$updateTools = @('ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" })
+$updateTools = @('ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'InstallWinget' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" })
 if ($updateTools.Count -gt 1) {
     throw "Only one at a time: $($updateTools -join ', ')."
 }
@@ -210,12 +216,12 @@ foreach ($name in 'TargetVersion', 'ForceReboot', 'NoReboot') {
 if ($ForceReboot -and $NoReboot) {
     throw "-ForceReboot and -NoReboot don't go together."
 }
-if ($MultiClientMode -and ($Gui -or $Keeper -or $Skills -or $Audit -or $ForceOnlineWU -or $ForceWSUSWU -or $CleanWUBackup -or $RepairWindows -or $CleanWinSxS -or $UpdateOnly)) {
-    $with = @('Gui', 'Keeper', 'Skills', 'Audit', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'UpdateOnly' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" }) -join ', '
+if ($MultiClientMode -and ($Gui -or $Keeper -or $Skills -or $Audit -or $ForceOnlineWU -or $ForceWSUSWU -or $CleanWUBackup -or $RepairWindows -or $CleanWinSxS -or $InstallWinget -or $UpdateOnly)) {
+    $with = @('Gui', 'Keeper', 'Skills', 'Audit', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'InstallWinget', 'UpdateOnly' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" }) -join ', '
     throw "-MultiClientMode goes with the report (alone, or with -DryRun, -DebugLog, -Only, -Choose or -OutRTF) and with -Configure, not with $with."
 }
-if ($OutRTF -and ($Gui -or $Keeper -or $Skills -or $Audit -or $ForceOnlineWU -or $ForceWSUSWU -or $CleanWUBackup -or $RepairWindows -or $CleanWinSxS -or $UpdateOnly -or $Configure)) {
-    $with = @('Gui', 'Keeper', 'Skills', 'Audit', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'UpdateOnly', 'Configure' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" }) -join ', '
+if ($OutRTF -and ($Gui -or $Keeper -or $Skills -or $Audit -or $ForceOnlineWU -or $ForceWSUSWU -or $CleanWUBackup -or $RepairWindows -or $CleanWinSxS -or $InstallWinget -or $UpdateOnly -or $Configure)) {
+    $with = @('Gui', 'Keeper', 'Skills', 'Audit', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'InstallWinget', 'UpdateOnly', 'Configure' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" }) -join ', '
     throw "-OutRTF goes with the report (alone, or with -DryRun, -DebugLog, -Only, -Choose or -MultiClientMode), not with $with."
 }
 
@@ -480,7 +486,8 @@ elseif (-not $Quiet) {
     Write-Host "  .\Start.ps1 -CleanWUBackup  As administrator: delete the Windows Update backups those two leave" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -RepairWindows  As administrator: repair Windows (DISM, then SFC)" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -CleanWinSxS  As administrator: clean the component store (DISM /ResetBase), after a confirmation" -ForegroundColor DarkGray
-    Write-Host "  .\Start.ps1 -Audit      Audit a client's network, AD, servers, Microsoft 365 and domains (opens the audit window)" -ForegroundColor DarkGray
+    Write-Host "  .\Start.ps1 -InstallWinget  Install winget or update it to its latest version (as administrator: for every user)" -ForegroundColor DarkGray
+    Write-Host "  .\Start.ps1 -Audit     Audit a client's network, AD, servers, Microsoft 365 and domains (opens the audit window)" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -Audit -Console  The same in the terminal instead of the window" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -Audit -AddSubnet 10.0.20.0/24  The audit's options (see Audit.ps1) work here too" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -Gui         Open the Script Manager to turn reports on/off and run them" -ForegroundColor DarkGray
@@ -791,6 +798,11 @@ if ($RepairWindows) {
 
 if ($CleanWinSxS) {
     & (Join-Path $PSScriptRoot "Clean-WinSxS.ps1")
+    return
+}
+
+if ($InstallWinget) {
+    & (Join-Path $PSScriptRoot "Install-Winget.ps1")
     return
 }
 

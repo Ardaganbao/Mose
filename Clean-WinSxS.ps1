@@ -54,6 +54,8 @@ function Test-PendingRestart {
 # Runs a program of Windows (sfc, dism) and shows its progress: its percentages as a bar, with a line at each 10%
 # for the Script Manager and the logs, and its other lines as they come. Returns its exit code and its lines.
 function Invoke-ToolWithProgress([string]$FilePath, [string]$Arguments, [string]$Activity, [Text.Encoding]$Encoding) {
+    # Start.ps1 hides the progress bars for its own downloads, and the tools it runs inherit that: shown here.
+    $ProgressPreference = 'Continue'
     $info = New-Object System.Diagnostics.ProcessStartInfo
     $info.FileName = $FilePath
     $info.Arguments = $Arguments

@@ -652,6 +652,8 @@ function Get-DownloadBlockers {
 # of a download, 5 of the rest, when it does not move), and the title of each update when it starts on it. A download
 # also shows what was really received and how fast, and says why when nothing comes.
 function Wait-UpdateJob($Job, [string]$Activity, [string]$Kind) {
+    # Start.ps1 hides the progress bars for its own downloads, and the tools it runs inherit that: shown here.
+    $ProgressPreference = 'Continue'
     $start = Get-Date
     $lastStep = -1
     $lastLine = $start
@@ -780,6 +782,8 @@ function Invoke-UpdateJob($Worker, [string]$Kind, [string]$Activity, [string]$Cr
     }
     finally {
         if (-not $job.IsCompleted) {
+            # The bar Wait-UpdateJob shows: removed (it would stay with Start.ps1's hidden progress).
+            $ProgressPreference = 'Continue'
             Write-Progress -Activity $Activity -Completed
             try { $job.RequestAbort() } catch { }
         }
