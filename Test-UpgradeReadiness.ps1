@@ -565,9 +565,11 @@ function Set-WindowsTarget($Target) {
 
 function New-UpdateCollection { New-Object -ComObject Microsoft.Update.UpdateColl }
 
-# Installs the target version from Windows Update itself, when the computer has an older one. On a WSUS computer
-# too: WSUS only offers a new version of Windows that was approved on it. Not while the firmware must change first.
-function Install-WindowsUpgrade($Target, $Current, $Session) {
+# Installs the target version, when the computer has an older one: the offer of the scripts' own search (-Found, its
+# updates), else from Windows Update itself, also on a WSUS computer (WSUS only offers a new version of Windows that
+# was approved on it). A new search does not always offer it again, and can take 10 minutes. Not while the firmware
+# must change first.
+function Install-WindowsUpgrade($Target, $Current, $Session, $Found) {
     if (-not $Target -or (Compare-WindowsVersion $Current $Target) -ge 0) { return }
     if ($UpgradeState.FirmwareChangeNeeded -or $UpgradeState.RestartNeeded) {
         Write-Warn "$($Target.Product) $($Target.Version) is not installed now: the fixes made need a restart (and the firmware switched to UEFI) first. Run this again after."
@@ -576,14 +578,20 @@ function Install-WindowsUpgrade($Target, $Current, $Session) {
     Write-Stage "Upgrading to $($Target.Product) $($Target.Version)"
     $wanted = [regex]::Escape("$($Target.Product), version $($Target.Version)")
     $offer = $null
-    try {
-        $searcher = $Session.CreateUpdateSearcher()
-        $searcher.ServerSelection = 2
-        Write-Info "Searching Windows Update for $($Target.Product) $($Target.Version)"
-        $offer = @($searcher.Search('IsInstalled=0 and IsHidden=0').Updates | Where-Object { "$($_.Title)" -match $wanted }) | Select-Object -First 1
+    if ($Found) { $offer = @(foreach ($update in $Found) { if ("$($update.Title)" -match $wanted -and -not $update.IsInstalled) { $update } }) | Select-Object -First 1 }
+    if ($offer) {
+        Write-Info "Offered by the search above: $($offer.Title)"
     }
-    catch {
-        Write-Warn "Windows Update could not be searched for the new version: $($_.Exception.Message)"
+    else {
+        try {
+            $searcher = $Session.CreateUpdateSearcher()
+            $searcher.ServerSelection = 2
+            Write-Info "Searching Windows Update for $($Target.Product) $($Target.Version) (it can take 10 minutes)"
+            $offer = @($searcher.Search('IsInstalled=0 and IsHidden=0').Updates | Where-Object { "$($_.Title)" -match $wanted }) | Select-Object -First 1
+        }
+        catch {
+            Write-Warn "Windows Update could not be searched for the new version: $($_.Exception.Message)"
+        }
     }
     if (-not $offer) {
         Write-Warn "Windows Update does not offer $($Target.Product) $($Target.Version) to this computer (not ready for it, held back by Microsoft, or the policy not read yet). Test-UpgradeReadiness.ps1 says why. To upgrade anyway: mount its ISO and run setup.exe /auto upgrade /dynamicupdate disable /eula accept"

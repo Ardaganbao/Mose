@@ -325,7 +325,7 @@ try {
     # endregion
 
     # New version of Windows, when the target is newer: from Windows Update itself
-    if ($windowsTarget) { Install-WindowsUpgrade -Target $windowsTarget -Current $currentWindows -Session $session }
+    if ($windowsTarget) { Install-WindowsUpgrade -Target $windowsTarget -Current $currentWindows -Session $session -Found $(if ($searchRes) { $searchRes.Updates }) }
 
     # region Summarize and optional reboot
     Write-Stage "Final status"
