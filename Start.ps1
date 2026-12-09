@@ -30,7 +30,8 @@ param(
     [Parameter()]
     [switch]$UpdateOnly,
 
-    # Open Manager.ps1 after updating instead of running the scripts; with -Keeper, the Keeper window.
+    # Open Manager.ps1 after updating instead of running the scripts; with -Keeper, the Keeper window;
+    # with -Audit, the audit window.
     [Parameter()]
     [switch]$Gui,
 
@@ -130,6 +131,56 @@ param(
     [Parameter()]
     [switch]$CleanWinSxS,
 
+    # Run the IT audit of a client (Audit.ps1) after updating, instead of the report. The audit scripts
+    # are downloaded the first time. The audit opens in a window by default; -Console runs it in the terminal.
+    [Parameter()]
+    [switch]$Audit,
+
+    # Run the audit in the terminal instead of its window (the window is the default with -Audit).
+    [Parameter()]
+    [switch]$Console,
+
+    # The audit's own options, passed on to Audit.ps1 with -Audit (Audit.ps1 says what each one does),
+    # e.g. .\Start.ps1 -Audit -AddSubnet 10.0.20.0/24 -Skip SpeedTest.
+    [Parameter()]
+    [string]$Client,
+
+    [Parameter()]
+    [string[]]$Domain,
+
+    [Parameter()]
+    [string[]]$Subnet,
+
+    [Parameter()]
+    [string[]]$AddSubnet,
+
+    [Parameter()]
+    [string[]]$SnmpCommunity,
+
+    [Parameter()]
+    [string[]]$Skip,
+
+    [Parameter()]
+    [string]$ADServer,
+
+    [Parameter()]
+    [pscredential]$ADCredential,
+
+    [Parameter()]
+    [pscredential]$AdminCredential,
+
+    [Parameter()]
+    [string]$Tenant,
+
+    [Parameter()]
+    [switch]$NonInteractive,
+
+    [Parameter()]
+    [switch]$ScanOtherNetworks,
+
+    [Parameter()]
+    [switch]$Microsoft365,
+
     # Set internally when the script restarts after all updates were downloaded.
     [Parameter(DontShow)]
     [switch]$UpdatesApplied,
@@ -159,12 +210,12 @@ foreach ($name in 'TargetVersion', 'ForceReboot', 'NoReboot') {
 if ($ForceReboot -and $NoReboot) {
     throw "-ForceReboot and -NoReboot don't go together."
 }
-if ($MultiClientMode -and ($Gui -or $Keeper -or $Skills -or $ForceOnlineWU -or $ForceWSUSWU -or $CleanWUBackup -or $RepairWindows -or $CleanWinSxS -or $UpdateOnly)) {
-    $with = @('Gui', 'Keeper', 'Skills', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'UpdateOnly' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" }) -join ', '
+if ($MultiClientMode -and ($Gui -or $Keeper -or $Skills -or $Audit -or $ForceOnlineWU -or $ForceWSUSWU -or $CleanWUBackup -or $RepairWindows -or $CleanWinSxS -or $UpdateOnly)) {
+    $with = @('Gui', 'Keeper', 'Skills', 'Audit', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'UpdateOnly' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" }) -join ', '
     throw "-MultiClientMode goes with the report (alone, or with -DryRun, -DebugLog, -Only, -Choose or -OutRTF) and with -Configure, not with $with."
 }
-if ($OutRTF -and ($Gui -or $Keeper -or $Skills -or $ForceOnlineWU -or $ForceWSUSWU -or $CleanWUBackup -or $RepairWindows -or $CleanWinSxS -or $UpdateOnly -or $Configure)) {
-    $with = @('Gui', 'Keeper', 'Skills', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'UpdateOnly', 'Configure' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" }) -join ', '
+if ($OutRTF -and ($Gui -or $Keeper -or $Skills -or $Audit -or $ForceOnlineWU -or $ForceWSUSWU -or $CleanWUBackup -or $RepairWindows -or $CleanWinSxS -or $UpdateOnly -or $Configure)) {
+    $with = @('Gui', 'Keeper', 'Skills', 'Audit', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'UpdateOnly', 'Configure' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" }) -join ', '
     throw "-OutRTF goes with the report (alone, or with -DryRun, -DebugLog, -Only, -Choose or -MultiClientMode), not with $with."
 }
 
@@ -210,6 +261,13 @@ if (-not $PSCommandPath) {
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 Set-StrictMode -Version Latest
+
+# The audit's options do nothing without -Audit: say so before updating, rather than run the report.
+$auditOptions = @('Client', 'Domain', 'Subnet', 'AddSubnet', 'SnmpCommunity', 'Skip', 'ADServer', 'ADCredential', 'AdminCredential', 'Tenant', 'NonInteractive', 'ScanOtherNetworks', 'Microsoft365')
+$givenAuditOptions = @($auditOptions | Where-Object { $PSBoundParameters.ContainsKey($_) })
+if ($givenAuditOptions.Count -gt 0 -and -not $Audit) {
+    throw "$(($givenAuditOptions | ForEach-Object { "-$_" }) -join ', ') $(if ($givenAuditOptions.Count -eq 1) { 'is an option' } else { 'are options' }) of the IT audit: add -Audit."
+}
 
 # The version is the git commit this folder was last updated to (kept out of the repository, see .gitignore).
 $VersionPath = Join-Path $PSScriptRoot "installed-version.txt"
@@ -422,6 +480,9 @@ elseif (-not $Quiet) {
     Write-Host "  .\Start.ps1 -CleanWUBackup  As administrator: delete the Windows Update backups those two leave" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -RepairWindows  As administrator: repair Windows (DISM, then SFC)" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -CleanWinSxS  As administrator: clean the component store (DISM /ResetBase), after a confirmation" -ForegroundColor DarkGray
+    Write-Host "  .\Start.ps1 -Audit      Audit a client's network, AD, servers, Microsoft 365 and domains (opens the audit window)" -ForegroundColor DarkGray
+    Write-Host "  .\Start.ps1 -Audit -Console  The same in the terminal instead of the window" -ForegroundColor DarkGray
+    Write-Host "  .\Start.ps1 -Audit -AddSubnet 10.0.20.0/24  The audit's options (see Audit.ps1) work here too" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -Gui         Open the Script Manager to turn reports on/off and run them" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -UpdateOnly  Update without running anything" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -SkipUpdate  Run without checking GitHub" -ForegroundColor DarkGray
@@ -628,6 +689,10 @@ if (-not $UpdatesApplied -and ($FirstRun -or -not $SkipUpdate)) {
             ($Skills -or (Test-Path -LiteralPath (Join-Path $PSScriptRoot "Install-Skills.ps1") -PathType Leaf))) {
             $files += @($config.Skills)
         }
+        # The audit scripts only where audits are run: with -Audit, and once they are here.
+        if ($config.PSObject.Properties['Audit']) {
+            $files += @($config.Audit | Where-Object { $Audit -or (Test-Path -LiteralPath (Join-Path $PSScriptRoot $_) -PathType Leaf) })
+        }
         $changed = @($files | Where-Object { Update-RepoFile -Name $_ })
         $skillsChanged = @($changed | Where-Object { $config.PSObject.Properties['Skills'] -and @($config.Skills) -contains $_ })
 
@@ -746,6 +811,23 @@ if ($ForceOnlineWU -or $ForceWSUSWU) {
     # Written without strict mode, which is on here.
     Set-StrictMode -Off
     & (Join-Path $PSScriptRoot $(if ($ForceOnlineWU) { "Force-Online-WU.ps1" } else { "Force-WSUS-Client.ps1" })) @updateParameters
+    return
+}
+
+if ($Audit) {
+    # The audit's options given to Start.ps1 go on to it.
+    $auditParameters = @{}
+    foreach ($name in $auditOptions) {
+        if ($PSBoundParameters.ContainsKey($name)) {
+            $auditParameters[$name] = $PSBoundParameters[$name]
+        }
+    }
+    # The window is the default; -Console runs it in the terminal, and -NonInteractive always runs
+    # headless (the window needs someone), so it stays in the terminal too.
+    if ($Gui -or (-not $Console -and -not $NonInteractive)) {
+        $auditParameters.Gui = $true
+    }
+    & (Join-Path $PSScriptRoot "Audit.ps1") @auditParameters
     return
 }
 
