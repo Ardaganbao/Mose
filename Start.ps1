@@ -120,6 +120,16 @@ param(
     [Parameter()]
     [switch]$CleanWUBackup,
 
+    # Repair Windows: DISM checks and repairs the component store, then SFC the system files (Repair-Windows.ps1),
+    # after updating, instead of the report. As administrator.
+    [Parameter()]
+    [switch]$RepairWindows,
+
+    # Clean the component store (WinSxS) with DISM /StartComponentCleanup /ResetBase after a confirmation
+    # (Clean-WinSxS.ps1), after updating, instead of the report. As administrator.
+    [Parameter()]
+    [switch]$CleanWinSxS,
+
     # Set internally when the script restarts after all updates were downloaded.
     [Parameter(DontShow)]
     [switch]$UpdatesApplied,
@@ -134,7 +144,7 @@ param(
 )
 
 # Before the update, so that nothing runs for a mistake.
-$updateTools = @('ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" })
+$updateTools = @('ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" })
 if ($updateTools.Count -gt 1) {
     throw "Only one at a time: $($updateTools -join ', ')."
 }
@@ -149,12 +159,12 @@ foreach ($name in 'TargetVersion', 'ForceReboot', 'NoReboot') {
 if ($ForceReboot -and $NoReboot) {
     throw "-ForceReboot and -NoReboot don't go together."
 }
-if ($MultiClientMode -and ($Gui -or $Keeper -or $Skills -or $ForceOnlineWU -or $ForceWSUSWU -or $CleanWUBackup -or $UpdateOnly)) {
-    $with = @('Gui', 'Keeper', 'Skills', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'UpdateOnly' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" }) -join ', '
+if ($MultiClientMode -and ($Gui -or $Keeper -or $Skills -or $ForceOnlineWU -or $ForceWSUSWU -or $CleanWUBackup -or $RepairWindows -or $CleanWinSxS -or $UpdateOnly)) {
+    $with = @('Gui', 'Keeper', 'Skills', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'UpdateOnly' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" }) -join ', '
     throw "-MultiClientMode goes with the report (alone, or with -DryRun, -DebugLog, -Only, -Choose or -OutRTF) and with -Configure, not with $with."
 }
-if ($OutRTF -and ($Gui -or $Keeper -or $Skills -or $ForceOnlineWU -or $ForceWSUSWU -or $CleanWUBackup -or $UpdateOnly -or $Configure)) {
-    $with = @('Gui', 'Keeper', 'Skills', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'UpdateOnly', 'Configure' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" }) -join ', '
+if ($OutRTF -and ($Gui -or $Keeper -or $Skills -or $ForceOnlineWU -or $ForceWSUSWU -or $CleanWUBackup -or $RepairWindows -or $CleanWinSxS -or $UpdateOnly -or $Configure)) {
+    $with = @('Gui', 'Keeper', 'Skills', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'UpdateOnly', 'Configure' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" }) -join ', '
     throw "-OutRTF goes with the report (alone, or with -DryRun, -DebugLog, -Only, -Choose or -MultiClientMode), not with $with."
 }
 
@@ -410,6 +420,8 @@ elseif (-not $Quiet) {
     Write-Host "  .\Start.ps1 -ForceWSUSWU -WsusServer wsus01  As administrator: the same from a WSUS server" -ForegroundColor DarkGray
     Write-Host "                           With -TargetVersion 'Windows 11 25H2', -ForceReboot or -NoReboot, nothing is asked" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -CleanWUBackup  As administrator: delete the Windows Update backups those two leave" -ForegroundColor DarkGray
+    Write-Host "  .\Start.ps1 -RepairWindows  As administrator: repair Windows (DISM, then SFC)" -ForegroundColor DarkGray
+    Write-Host "  .\Start.ps1 -CleanWinSxS  As administrator: clean the component store (DISM /ResetBase), after a confirmation" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -Gui         Open the Script Manager to turn reports on/off and run them" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -UpdateOnly  Update without running anything" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -SkipUpdate  Run without checking GitHub" -ForegroundColor DarkGray
@@ -704,6 +716,16 @@ if ($Skills) {
 
 if ($CleanWUBackup) {
     & (Join-Path $PSScriptRoot "Clean-WU-Backup.ps1")
+    return
+}
+
+if ($RepairWindows) {
+    & (Join-Path $PSScriptRoot "Repair-Windows.ps1")
+    return
+}
+
+if ($CleanWinSxS) {
+    & (Join-Path $PSScriptRoot "Clean-WinSxS.ps1")
     return
 }
 

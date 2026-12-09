@@ -17,7 +17,9 @@
         "Force-Online-WU.ps1",
         "Force-WSUS-Client.ps1",
         "Test-UpgradeReadiness.ps1",
-        "Clean-WU-Backup.ps1"
+        "Clean-WU-Backup.ps1",
+        "Repair-Windows.ps1",
+        "Clean-WinSxS.ps1"
     ],
     "Modules": [
         "IDRAC.ps1",
@@ -51,6 +53,8 @@
         "Force-Online-WU.ps1",
         "Force-WSUS-Client.ps1",
         "Test-UpgradeReadiness.ps1",
-        "Clean-WU-Backup.ps1"
+        "Clean-WU-Backup.ps1",
+        "Repair-Windows.ps1",
+        "Clean-WinSxS.ps1"
     ]
 }
