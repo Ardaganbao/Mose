@@ -50,7 +50,10 @@ function Invoke-ToolWithProgress([string]$FilePath, [string]$Arguments, [string]
     $info.UseShellExecute = $false
     $info.RedirectStandardOutput = $true
     $info.StandardOutputEncoding = $Encoding
+    # Its input closed: a question (DISM's "Restart now? (Y/N)") would wait unseen, as its line has no end.
+    $info.RedirectStandardInput = $true
     $process = [System.Diagnostics.Process]::Start($info)
+    $process.StandardInput.Close()
     $lines = New-Object System.Collections.Generic.List[string]
     $buffer = New-Object char[] 512
     $text = New-Object System.Text.StringBuilder

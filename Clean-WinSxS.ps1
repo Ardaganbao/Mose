@@ -60,7 +60,10 @@ function Invoke-ToolWithProgress([string]$FilePath, [string]$Arguments, [string]
     $info.UseShellExecute = $false
     $info.RedirectStandardOutput = $true
     $info.StandardOutputEncoding = $Encoding
+    # Its input closed: a question (DISM's "Restart now? (Y/N)") would wait unseen, as its line has no end.
+    $info.RedirectStandardInput = $true
     $process = [System.Diagnostics.Process]::Start($info)
+    $process.StandardInput.Close()
     $lines = New-Object System.Collections.Generic.List[string]
     $buffer = New-Object char[] 512
     $text = New-Object System.Text.StringBuilder
@@ -145,10 +148,13 @@ if ($MyInvocation.InvocationName -ne '.') {
 
     Write-Stage "Step 1 of 2: analyzing the component store (DISM /AnalyzeComponentStore, often 1 to 5 minutes)"
     $start = Get-Date
-    $analysis = Invoke-ToolWithProgress -FilePath $dism -Arguments '/Online /Cleanup-Image /AnalyzeComponentStore' -Activity 'DISM: analyzing the component store' -Encoding $encoding
-    if ($analysis.ExitCode -ne 0) {
+    $analysis = Invoke-ToolWithProgress -FilePath $dism -Arguments '/Online /Cleanup-Image /AnalyzeComponentStore /NoRestart' -Activity 'DISM: analyzing the component store' -Encoding $encoding
+    if ($analysis.ExitCode -notin 0, 3010) {
         Write-Warn "DISM could not analyze the component store (code 0x$('{0:X8}' -f $analysis.ExitCode)): $(Get-DismErrorText $analysis.ExitCode)"
         exit 1
+    }
+    if ($analysis.ExitCode -eq 3010) {
+        Write-Warn 'DISM says Windows must restart to finish installing updates: restart before cleaning, or the cleanup may fail or free little.'
     }
     Write-Info "Analyzed in $(Format-Elapsed $start). The size Explorer shows for WinSxS counts the files shared with Windows twice: the real size is above."
     if ($AnalyzeOnly) {
@@ -172,7 +178,7 @@ if ($MyInvocation.InvocationName -ne '.') {
     }
     Write-Info 'It can stay a long time at the same percentage (often 10% or 20%): DISM is working, let it end.'
     $start = Get-Date
-    $arguments = '/Online /Cleanup-Image /StartComponentCleanup' + $(if (-not $KeepUninstall) { ' /ResetBase' })
+    $arguments = '/Online /Cleanup-Image /StartComponentCleanup' + $(if (-not $KeepUninstall) { ' /ResetBase' }) + ' /NoRestart'
     $cleanup = Invoke-ToolWithProgress -FilePath $dism -Arguments $arguments -Activity 'DISM: cleaning the component store' -Encoding $encoding
     $freed = (Get-FreeSpace) - $freeBefore
     if ($cleanup.ExitCode -notin 0, 3010) {
