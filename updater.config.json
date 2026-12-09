@@ -16,6 +16,7 @@
         "latest-versions.json",
         "Force-Online-WU.ps1",
         "Force-WSUS-Client.ps1",
+        "Test-UpgradeReadiness.ps1",
         "Clean-WU-Backup.ps1"
     ],
     "Modules": [
@@ -49,6 +50,7 @@
     "Tools": [
         "Force-Online-WU.ps1",
         "Force-WSUS-Client.ps1",
+        "Test-UpgradeReadiness.ps1",
         "Clean-WU-Backup.ps1"
     ]
 }

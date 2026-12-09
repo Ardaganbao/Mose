@@ -1,0 +1,637 @@
+<#
+.SYNOPSIS
+    Checks whether this computer can take the newest version of Windows, says why not and how to solve it, and
+    solves after a confirmation what can be solved from Windows.
+
+.DESCRIPTION
+    Run alone (one of the Script Manager's tools), it checks the computer and offers the fixes. Force-Online-WU.ps1
+    and Force-WSUS-Client.ps1 load it for their target version of Windows, which uses the same checks.
+
+    Checked: the TPM 2.0, UEFI firmware and Secure Boot, the memory, the system disk and its free space, and Windows'
+    own compatibility check (which also knows the processor, and the versions Microsoft holds back on a computer).
+    Solved here, after a confirmation: a TPM that Windows has not prepared, Windows' check run again, C: extended into
+    free space of its disk, the old Windows Update backups deleted, and a legacy BIOS computer's MBR disk converted
+    to GPT (Microsoft's MBR2GPT), after which its firmware must be switched to UEFI before it starts again.
+
+.PARAMETER Version
+    Run alone: the version to check, e.g. '25H2'. Default: the newest one this script knows that is newer than the computer's.
+
+.NOTES
+    Run as Administrator.
+#>
+# Loaded by the Windows Update scripts, this param block sets $Version in their scope: they must not use a $Version of their own.
+[CmdletBinding()]
+param(
+    [string]$Version
+)
+
+# Run alone, the messages of the Windows Update scripts.
+if (-not (Get-Command Write-Info -ErrorAction SilentlyContinue)) {
+    function Write-Stage($msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
+    function Write-Info($msg) { Write-Host "[*] $msg" -ForegroundColor Gray }
+    function Write-Warn($msg) { Write-Host "[!] $msg" -ForegroundColor Yellow }
+    function Write-Ok($msg) { Write-Host "[ok] $msg" -ForegroundColor Green }
+}
+
+# ----------------- Versions of Windows -----------------
+# The versions offered as the target, newest first: add a new one when Microsoft releases it. -TargetVersion
+# of the Windows Update scripts can also give another one.
+$windowsVersions = [ordered]@{ 'Windows 11' = @('26H2', '25H2'); 'Windows 10' = @('22H2') }
+# Where a GPO, or these scripts, keep Windows on a version: TargetReleaseVersion, ProductVersion, TargetReleaseVersionInfo.
+$targetPolicyKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
+$appraiserKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\TargetVersionUpgradeExperienceIndicators'
+# What the fixes did: the Windows Update scripts don't restart the computer when its firmware must change first.
+$UpgradeState = @{ FirmwareChangeNeeded = $false; RestartNeeded = $false }
+
+# This Windows: whether it is a client that gets new versions (not Windows Server, nor an LTSC edition), its product by
+# its name (Windows 10, 11, a later one), else by its build (its ProductName says Windows 10 on Windows 11 too), and
+# its version (22H2).
+function Get-WindowsVersionInfo {
+    $current = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+    $build = [int]$current.CurrentBuild
+    $os = Get-CimInstance -ClassName Win32_OperatingSystem
+    $version = if ($current.PSObject.Properties['DisplayVersion'] -and $current.DisplayVersion) { "$($current.DisplayVersion)" } else { "$($current.ReleaseId)" }
+    $ltsc = "$($current.EditionID)" -match 'EnterpriseS|LTSC' -or "$($os.Caption)" -match 'LTSC'
+    [pscustomobject]@{
+        Caption = "$($os.Caption)"
+        Client  = [int]$os.ProductType -eq 1 -and -not $ltsc
+        Kind    = if ([int]$os.ProductType -ne 1) { 'Windows Server' } elseif ($ltsc) { 'An LTSC edition of Windows' } else { '' }
+        Product = if ("$($os.Caption)" -match 'Windows (\d{2})\b') { "Windows $($Matches[1])" } elseif ($build -ge 22000) { 'Windows 11' } else { 'Windows 10' }
+        Version = $version.ToUpperInvariant()
+        Build   = "$build.$($current.UBR)"
+    }
+}
+
+function Get-ProductNumber($Product) { return [int]("$Product" -replace '\D', '') }
+
+# Negative when $A is an older Windows than $B: Windows 10 before 11 (and a later one), then by version (21H2 before 22H2).
+function Compare-WindowsVersion($A, $B) {
+    $first = Get-ProductNumber $A.Product
+    $second = Get-ProductNumber $B.Product
+    if ($first -ne $second) { return $first.CompareTo($second) }
+    return [string]::CompareOrdinal($A.Version, $B.Version)
+}
+
+# The newest version this script knows that is newer than the computer's, of its product or a later one.
+function Get-NextWindowsVersion($Current) {
+    foreach ($product in @($windowsVersions.Keys | Sort-Object { Get-ProductNumber $_ } -Descending)) {
+        foreach ($version in $windowsVersions[$product]) {
+            $candidate = [pscustomobject]@{ Product = $product; Version = $version }
+            if ((Compare-WindowsVersion $Current $candidate) -lt 0) { return $candidate }
+        }
+    }
+    return $null
+}
+
+# ----------------- Windows' own check -----------------
+
+# Windows' own result for a version (as PC Health Check and Windows Update use it): ready (Green), ready with
+# warnings (Yellow) or not (Red), the hardware it lacks, a hold of Microsoft, and when it checked.
+function Get-AppraiserResult([string]$Version) {
+    $key = @(Get-ChildItem -Path $appraiserKey -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match "^[A-Z]{2}$Version$" }) | Select-Object -First 1
+    if (-not $key) { return [pscustomobject]@{ Found = $false; Result = ''; Hardware = @(); HoldId = ''; HoldReason = ''; Missing = @(); Checked = $null } }
+    $values = Get-ItemProperty -Path $key.PSPath
+    $none = { param($List) @($List | Where-Object { "$_" -and "$_" -ne 'None' } | ForEach-Object { "$_" }) }
+    $checked = $null
+    if ("$($values.TimestampEpochString)" -match '^\d+$') { $checked = [DateTimeOffset]::FromUnixTimeSeconds([long]$values.TimestampEpochString).LocalDateTime }
+    [pscustomobject]@{
+        Found      = $true
+        Result     = "$($values.UpgEx)"
+        Hardware   = @(& $none $values.RedReason)
+        HoldId     = @(& $none $values.GatedBlockId) -join ', '
+        HoldReason = @(& $none $values.GatedBlockReason) -join ', '
+        Missing    = @(& $none $values.FailedPrereqs)
+        Checked    = $checked
+    }
+}
+
+# What the menu says of a version: ready, not ready and why, or not checked.
+function Get-UpgradeReadiness([string]$Version) {
+    $check = Get-AppraiserResult $Version
+    if (-not $check.Found) { return 'not checked by Windows yet' }
+    switch ($check.Result) {
+        'Green' { return 'ready' }
+        'Yellow' { return 'ready, with warnings' }
+        'Red' {
+            $reasons = @($check.Hardware) + @($(if ($check.HoldId) { "held back by Microsoft (hold $($check.HoldId))" })) + @($check.Missing | ForEach-Object { "not verified: $_" })
+            return "not ready$(if ($reasons) { ': ' + ($reasons -join ', ') })"
+        }
+    }
+    return "not known (Windows says '$($check.Result)')"
+}
+
+# What the menu says of a version: the one the computer has, an older one, or whether Windows found it ready for it.
+function Get-TargetNote($Current, $Choice) {
+    $order = Compare-WindowsVersion $Current $Choice
+    if ($order -eq 0) { return 'the version it has' }
+    if ($order -gt 0) { return 'older than the version it has: Windows does not go back' }
+    if ($Choice.Product -ne 'Windows 10') { return Get-UpgradeReadiness $Choice.Version }
+    return ''
+}
+
+function Get-LatestCheckTime {
+    $times = @(Get-ChildItem -Path $appraiserKey -ErrorAction SilentlyContinue | ForEach-Object { (Get-ItemProperty -Path $_.PSPath).TimestampEpochString } | Where-Object { "$_" -match '^\d+$' } | ForEach-Object { [long]$_ })
+    if ($times.Count -eq 0) { return 0 }
+    return ($times | Measure-Object -Maximum).Maximum
+}
+
+# Has Windows check the computer again (its Compatibility Appraiser task), and waits until it wrote its new result.
+function Update-UpgradeCheck {
+    $before = Get-LatestCheckTime
+    $tasks = @(Get-ScheduledTask -TaskPath '\Microsoft\Windows\Application Experience\' -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -like 'Microsoft Compatibility Appraiser*' })
+    if ($tasks.Count -gt 0) { $tasks | Start-ScheduledTask }
+    else { Start-Process -FilePath (Join-Path $env:windir 'System32\CompatTelRunner.exe') -ArgumentList '-m:appraiser.dll -f:DoScheduledTelemetryRun' -WindowStyle Hidden }
+    Write-Info 'Windows is checking this computer again, for up to 15 minutes...'
+    $deadline = (Get-Date).AddMinutes(15)
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Seconds 20
+        if ((Get-LatestCheckTime) -gt $before) {
+            Write-Ok 'Windows checked this computer again.'
+            return $true
+        }
+    }
+    Write-Warn 'Windows did not finish its check within 15 minutes: run this again later.'
+    return $false
+}
+
+# ----------------- The computer -----------------
+
+# Physical, or the kind of VM, with its memory, and for Hyper-V the VM's and host's names (from its integration services).
+function Get-ComputerPlatform {
+    $system = Get-CimInstance -ClassName Win32_ComputerSystem
+    $maker = "$($system.Manufacturer)"
+    $model = "$($system.Model)"
+    $kind = if ($maker -match 'VMware') { 'VMware' }
+    elseif ($maker -match 'Microsoft' -and $model -match 'Virtual') { 'Hyper-V' }
+    elseif ("$maker $model" -match 'QEMU|KVM|Proxmox|Bochs') { 'KVM' }
+    elseif ("$maker $model" -match 'Nutanix|Xen|VirtualBox|innotek|Parallels') { 'VM' }
+    else { 'Physical' }
+    $guest = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters' -ErrorAction SilentlyContinue
+    [pscustomobject]@{
+        Kind     = $kind
+        Maker    = $maker
+        MemoryGB = [math]::Round([double]$system.TotalPhysicalMemory / 1GB, 1)
+        VmName   = if ($guest -and $guest.VirtualMachineName) { "$($guest.VirtualMachineName)" } else { '<VM name>' }
+        VmHost   = if ($guest -and $guest.PhysicalHostNameFullyQualified) { "$($guest.PhysicalHostNameFullyQualified)" } else { '' }
+    }
+}
+
+# How this Windows started: SecureBoot (UEFI with Secure Boot on), UEFI (off), BIOS (legacy), or Unknown.
+function Get-FirmwareState {
+    $ErrorActionPreference = 'Continue'
+    try {
+        if (Confirm-SecureBootUEFI -ErrorAction Stop) { return 'SecureBoot' }
+        return 'UEFI'
+    }
+    catch [System.PlatformNotSupportedException] {
+        return 'BIOS'
+    }
+    catch {
+        $boot = "$(bcdedit.exe /enum '{current}' 2>$null)"
+        if ($boot -match 'winload\.efi') { return 'UEFI-unknown' }
+        if ($boot -match 'winload\.exe') { return 'BIOS' }
+        return 'Unknown'
+    }
+}
+
+# Present: $null when Windows refused the question (not run as administrator).
+function Get-TpmState {
+    $failed = $null
+    $tpm = Get-CimInstance -Namespace 'root\cimv2\Security\MicrosoftTpm' -ClassName Win32_Tpm -ErrorAction SilentlyContinue -ErrorVariable failed
+    if (-not $tpm) {
+        $denied = @($failed | Where-Object { "$($_.Exception.NativeErrorCode)" -eq 'AccessDenied' }).Count -gt 0
+        return [pscustomobject]@{ Present = $(if ($denied) { $null } else { $false }); Version = ''; Ready = $null }
+    }
+    $ready = $null
+    try { $ready = [bool](Get-Tpm -ErrorAction Stop).TpmReady } catch { }
+    [pscustomobject]@{ Present = $true; Version = ("$($tpm.SpecVersion)" -split ',')[0].Trim(); Ready = $ready }
+}
+
+function Get-SystemDiskState {
+    $letter = $env:SystemDrive.TrimEnd(':')
+    $partition = Get-Partition -DriveLetter $letter -ErrorAction SilentlyContinue
+    $disk = if ($partition) { $partition | Get-Disk -ErrorAction SilentlyContinue } else { $null }
+    $volume = Get-Volume -DriveLetter $letter -ErrorAction SilentlyContinue
+    $largest = 0
+    try { $largest = (Get-PartitionSupportedSize -DriveLetter $letter -ErrorAction Stop).SizeMax } catch { }
+    [pscustomobject]@{
+        Letter     = $letter
+        DiskNumber = if ($disk) { [int]$disk.Number } else { -1 }
+        Style      = if ($disk) { "$($disk.PartitionStyle)" } else { '' }
+        DiskGB     = if ($disk) { [math]::Round($disk.Size / 1GB) } else { 0 }
+        FreeGB     = if ($volume) { [math]::Round($volume.SizeRemaining / 1GB, 1) } else { 0 }
+        GrowGB     = if ($partition -and $largest -gt $partition.Size + 1GB) { [math]::Round(($largest - $partition.Size) / 1GB) } else { 0 }
+    }
+}
+
+# The Windows Update backups that Force-Online-WU.ps1 and Force-WSUS-Client.ps1 leave, older than a day.
+function Get-OldUpdateBackups {
+    @(foreach ($place in @(@($env:windir, 'SoftwareDistribution'), @((Join-Path $env:windir 'System32'), 'catroot2'))) {
+            Get-ChildItem -LiteralPath $place[0] -Directory -Force -Filter "$($place[1]).bak_*" -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -match '^\w+\.bak_\d{8}_\d{6}$' -and $_.LastWriteTime -lt (Get-Date).AddDays(-1) }
+        })
+}
+
+# ----------------- The fixes this script can make -----------------
+
+function Initialize-UpgradeTpm {
+    $result = Initialize-Tpm -AllowClear:$false -AllowPhysicalPresence -ErrorAction Stop
+    if ($result.RestartRequired -or $result.ShutdownRequired) {
+        $UpgradeState.RestartNeeded = $true
+        Write-Warn 'The TPM is ready after a restart; the computer may ask at start to confirm it.'
+    }
+    else {
+        Write-Ok 'The TPM is ready.'
+    }
+}
+
+function Expand-SystemPartition {
+    $letter = $env:SystemDrive.TrimEnd(':')
+    $largest = (Get-PartitionSupportedSize -DriveLetter $letter -ErrorAction Stop).SizeMax
+    Resize-Partition -DriveLetter $letter -Size $largest -ErrorAction Stop
+    Write-Ok "$($env:SystemDrive) extended to $([math]::Round($largest / 1GB)) GB."
+}
+
+function Remove-OldUpdateBackups {
+    $clean = if ($PSScriptRoot) { Join-Path $PSScriptRoot 'Clean-WU-Backup.ps1' } else { '' }
+    if ($clean -and (Test-Path -LiteralPath $clean)) {
+        & $clean -OlderThanDays 1 -Force
+        return
+    }
+    foreach ($folder in Get-OldUpdateBackups) {
+        & $env:ComSpec /d /c "rd /s /q `"\\?\$($folder.FullName)`" 2>nul"
+        Write-Info "Deleted $($folder.FullName)"
+    }
+}
+
+# Microsoft's MBR2GPT: checks the disk first, suspends BitLocker, then converts it. The computer must then not start
+# again before its firmware is UEFI, so the Windows Update scripts no longer restart it.
+function Convert-SystemDiskToGpt([int]$DiskNumber) {
+    $ErrorActionPreference = 'Continue'
+    $tool = Join-Path $env:windir 'System32\MBR2GPT.exe'
+    if (-not (Test-Path -LiteralPath $tool)) { throw 'MBR2GPT.exe is not on this Windows: it comes with Windows 10 1703 and later.' }
+    Write-Info "Checking that disk $DiskNumber can be converted (MBR2GPT /validate)"
+    & $tool /validate "/disk:$DiskNumber" /allowFullOS | ForEach-Object { Write-Info "  $_" }
+    if ($LASTEXITCODE -ne 0) { throw "MBR2GPT says disk $DiskNumber can't be converted (code $LASTEXITCODE): see $env:windir\setupact.log." }
+    $bitLocker = Get-BitLockerVolume -MountPoint $env:SystemDrive -ErrorAction SilentlyContinue
+    if ($bitLocker -and "$($bitLocker.ProtectionStatus)" -eq 'On') {
+        Suspend-BitLocker -MountPoint $env:SystemDrive -RebootCount 2 | Out-Null
+        Write-Info 'BitLocker suspended for the next 2 restarts.'
+    }
+    & $tool /convert "/disk:$DiskNumber" /allowFullOS | ForEach-Object { Write-Info "  $_" }
+    if ($LASTEXITCODE -ne 0) { throw "MBR2GPT could not convert disk $DiskNumber (code $LASTEXITCODE): see $env:windir\setupact.log." }
+    $UpgradeState.FirmwareChangeNeeded = $true
+    Write-Warn 'The disk is GPT now. Before the computer starts again, switch its firmware to UEFI, or it will not start. This script does not restart it.'
+}
+
+# ----------------- What is missing, why, and the solution -----------------
+
+# How to give the computer a TPM 2.0 or Secure Boot, for its platform.
+function Get-PlatformSolution([string]$What, $Platform) {
+    $hyperV = "On the Hyper-V host$(if ($Platform.VmHost) { " ($($Platform.VmHost))" }), with the VM off"
+    switch ("$What/$($Platform.Kind)") {
+        'TPM/VMware' { return 'Shut the VM down, then Edit Settings > Add New Device > Trusted Platform Module. The VM needs EFI firmware, and vCenter a key provider (Configure > Key Providers, e.g. a Native Key Provider: keep its backup).' }
+        'TPM/Hyper-V' { return "$hyperV`: Set-VMKeyProtector -VMName '$($Platform.VmName)' -NewLocalKeyProtector; Enable-VMTPM -VMName '$($Platform.VmName)'. On a cluster, the other nodes need the VM's guardian certificates too." }
+        'TPM/KVM' { return 'With the VM off, add a TPM 2.0 to it (Proxmox: Hardware > Add > TPM State, version 2.0).' }
+        'TPM/VM' { return 'With the VM off, add a virtual TPM 2.0 to it in the hypervisor.' }
+        'TPM/Physical' { return "Turn the TPM on in the firmware setup (called Intel PTT, AMD fTPM or Security Chip), then start Windows. A computer that has none needs a TPM module, or another computer." }
+        'SecureBoot/VMware' { return 'Shut the VM down, then Edit Settings > VM Options > Boot Options > Secure Boot: on (with EFI firmware).' }
+        'SecureBoot/Hyper-V' { return "$hyperV`: Set-VMFirmware -VMName '$($Platform.VmName)' -EnableSecureBoot On -SecureBootTemplate MicrosoftWindows" }
+        'SecureBoot/KVM' { return 'With the VM off, give it OVMF (UEFI) firmware with Secure Boot keys (Proxmox: an EFI disk with pre-enrolled keys).' }
+        'SecureBoot/VM' { return 'With the VM off, turn Secure Boot on in its firmware settings in the hypervisor.' }
+        'SecureBoot/Physical' { return 'In the firmware setup, turn Secure Boot on, with the standard (Microsoft) keys.' }
+    }
+}
+
+# What keeps the computer from a version: each with what was found, why it matters, the solution, and the fix this
+# script can make (Auto, with its text, and the answer it asks for: y, or a word to type).
+function Get-UpgradeProblems([string]$Version) {
+    $problems = New-Object System.Collections.Generic.List[object]
+    $add = {
+        param($Name, $Found, $Why, $Solution, $AutoText = '', $Auto = $null, $Confirm = 'y', $Data = $null)
+        $problems.Add([pscustomobject]@{ Name = $Name; Found = $Found; Why = $Why; Solution = $Solution; AutoText = $AutoText; Auto = $Auto; Confirm = $Confirm; Data = $Data })
+    }
+    $platform = Get-ComputerPlatform
+    $firmware = Get-FirmwareState
+    $tpm = Get-TpmState
+    $disk = Get-SystemDiskState
+    $check = Get-AppraiserResult $Version
+    $vm = $platform.Kind -ne 'Physical'
+
+    if ($firmware -eq 'BIOS') {
+        $why = 'Windows 11 needs UEFI firmware with Secure Boot, which starts Windows from a GPT disk.'
+        $firmwareStep = switch ($platform.Kind) {
+            'VMware' { 'shut the VM down, then Edit Settings > VM Options > Boot Options > Firmware: EFI' }
+            'Physical' { 'set the boot mode to UEFI in the firmware setup (CSM or Legacy off)' }
+            default { 'switch the VM to UEFI (OVMF) firmware in the hypervisor, with the VM off' }
+        }
+        if ($platform.Kind -eq 'Hyper-V') {
+            & $add 'UEFI firmware' 'this VM is a generation 1 VM, which starts in legacy BIOS mode' $why 'A generation 1 VM cannot become generation 2: Windows 11 needs a new generation 2 VM. Not solvable on this VM.'
+        }
+        elseif ($disk.Style -eq 'MBR') {
+            & $add 'UEFI firmware' "this computer starts in legacy BIOS mode, from an MBR disk (disk $($disk.DiskNumber))" $why `
+                "1. Convert the system disk to GPT with Microsoft's MBR2GPT (this script can). 2. Before the computer starts again, $firmwareStep. 3. Turn Secure Boot on." `
+                "convert disk $($disk.DiskNumber) to GPT with MBR2GPT (checked first, BitLocker suspended); the computer must then not start again before its firmware is UEFI" `
+                { param($Problem) Convert-SystemDiskToGpt -DiskNumber $Problem.Data } 'CONVERT' $disk.DiskNumber
+        }
+        else {
+            & $add 'UEFI firmware' 'this computer starts in legacy BIOS mode' $why "$($firmwareStep.Substring(0, 1).ToUpperInvariant())$($firmwareStep.Substring(1)), then turn Secure Boot on."
+        }
+    }
+    elseif ($firmware -eq 'UEFI') {
+        & $add 'Secure Boot' 'off' 'Windows 11 needs Secure Boot, which only lets Windows start with a trusted boot loader.' (Get-PlatformSolution 'SecureBoot' $platform)
+    }
+    elseif ($firmware -in 'Unknown', 'UEFI-unknown') {
+        & $add 'Secure Boot' 'could not be checked' 'Windows 11 needs UEFI firmware with Secure Boot.' 'Run this as administrator to check it.'
+    }
+
+    if ($null -eq $tpm.Present) {
+        & $add 'TPM 2.0' 'could not be checked' 'Windows 11 needs a TPM 2.0.' 'Run this as administrator to check it.'
+    }
+    elseif (-not $tpm.Present) {
+        & $add 'TPM 2.0' 'none found' 'Windows 11 needs a TPM 2.0 security chip, physical or virtual.' (Get-PlatformSolution 'TPM' $platform)
+    }
+    elseif ($tpm.Version -notmatch '^2') {
+        & $add 'TPM 2.0' "a TPM $($tpm.Version)" 'Windows 11 needs a TPM 2.0.' $(if ($vm) { 'Give the VM a virtual TPM 2.0 instead: ' + (Get-PlatformSolution 'TPM' $platform) } else { 'Some computers switch their TPM to 2.0 with a firmware update or a tool of their manufacturer (Dell, HP, Lenovo); otherwise this computer cannot take Windows 11.' })
+    }
+    elseif ($tpm.Ready -eq $false) {
+        & $add 'TPM 2.0' 'present, but not prepared by Windows' 'Windows 11 uses the TPM once Windows has prepared it.' 'Prepare it (this script can); it may need a restart, and a confirmation at start.' 'prepare the TPM (Initialize-Tpm, nothing is erased)' { Initialize-UpgradeTpm }
+    }
+
+    if ($platform.MemoryGB -gt 0 -and $platform.MemoryGB -lt 3.8) {
+        & $add 'Memory' "$($platform.MemoryGB) GB" 'Windows 11 needs 4 GB of memory.' $(if ($vm) { 'Give the VM at least 4 GB of memory, with the VM off.' } else { 'Add memory to this computer.' })
+    }
+
+    $grow = if ($disk.GrowGB -gt 0) { "extend $($env:SystemDrive) into the $($disk.GrowGB) GB free on its disk" } else { '' }
+    if ($disk.DiskGB -gt 0 -and $disk.DiskGB -lt 64) {
+        & $add 'System disk' "$($disk.DiskGB) GB" 'Windows 11 needs a disk of 64 GB.' `
+            $(if ($vm) { "Make the VM's disk at least 64 GB in the hypervisor, then extend $($env:SystemDrive) (this script can, once the disk is larger)." } else { 'Put a larger disk in this computer.' }) `
+            $grow $(if ($grow) { { Expand-SystemPartition } } else { $null })
+    }
+    elseif ($disk.FreeGB -gt 0 -and $disk.FreeGB -lt 20) {
+        $backups = @(Get-OldUpdateBackups)
+        $solution = if ($grow) { "Extend $($env:SystemDrive) into the free space of its disk (this script can)." }
+        elseif ($backups.Count -gt 0) { "Delete the $($backups.Count) old Windows Update backups (this script can), then empty the Recycle Bin and run Disk Cleanup (cleanmgr) for system files." }
+        elseif ($vm) { "Make the VM's disk larger in the hypervisor, then extend $($env:SystemDrive); or run Disk Cleanup (cleanmgr) for system files." }
+        else { 'Run Disk Cleanup (cleanmgr) for system files, empty the Recycle Bin, and move or delete large files.' }
+        $fixText = if ($grow) { $grow } elseif ($backups.Count -gt 0) { "delete the $($backups.Count) Windows Update backups older than a day" } else { '' }
+        $fix = if ($grow) { { Expand-SystemPartition } } elseif ($backups.Count -gt 0) { { Remove-OldUpdateBackups } } else { $null }
+        & $add "Free space on $($env:SystemDrive)" "$($disk.FreeGB) GB" 'Installing a new version of Windows needs about 20 GB free.' $solution $fixText $fix
+    }
+
+    # What only Windows' own check knows: the processor, a hold of Microsoft, and what it could not verify. What it
+    # says of the TPM, Secure Boot, memory or disk that this script found fine is older than a fix.
+    if ($check.Found -and $check.Result -eq 'Red') {
+        $covered = 'tpm|secure|uefi|memory|ram|storage|disk|drive'
+        foreach ($code in $check.Hardware) {
+            if ($code -match 'cpu|processor|sse|popcnt|fms') {
+                & $add 'Processor' "not supported by this version (Windows: $code)" 'Windows 11 runs only on processors Microsoft supports.' $(if ($vm) { "The host's processor counts: this version needs a host with a supported processor." } else { 'Not solvable on this computer. Microsoft lets an upgrade from the ISO go on with the registry value AllowUpgradesWithUnsupportedTPMOrCPU, without support and without the guarantee of updates.' })
+            }
+            elseif ($code -notmatch $covered) {
+                & $add "Windows' check" "says $code" 'It keeps this computer from this version.' "Look up '$code' with 'Windows 11 upgrade' in Microsoft's documentation."
+            }
+            elseif (-not @($problems | Where-Object { $_.Name -match 'TPM|Secure|UEFI|Memory|disk|space' })) {
+                & $add "Windows' check" "still says $code, which is fine now" "Its last check$(if ($check.Checked) { " ($($check.Checked.ToString('dd/MM/yyyy HH:mm')))" }) is older than the fix." 'Have Windows check again (asked below).'
+            }
+        }
+        if ($check.HoldId) {
+            & $add 'Hold of Microsoft' "hold $($check.HoldId)$(if ($check.HoldReason) { ": $($check.HoldReason)" })" "Microsoft holds this version back on this computer because of a known problem with one of its drivers or applications." "Update that driver or application (the hold names it), or wait until Microsoft lifts the hold, or choose another version. Windows' release health page lists the known problems."
+        }
+        foreach ($item in $check.Missing) {
+            & $add "Windows' check" "could not verify $item" 'Windows does not offer a version it could not check the computer for.' 'Have Windows check again (asked below); if it stays, look up the item in Microsoft documentation.'
+        }
+    }
+    return , $problems
+}
+
+# Says why a version is not ready, with the solution, and makes the fixes this script can, after a confirmation.
+# -NoQuestions (a target version given): only says it. Then offers to have Windows check again.
+function Invoke-UpgradeDoctor([string]$Version, [string]$Product, [switch]$NoQuestions) {
+    $problems = Get-UpgradeProblems $Version
+    $check = Get-AppraiserResult $Version
+    Write-Host ''
+    if ($problems.Count -eq 0) {
+        Write-Info "Nothing found missing for $Product $Version$(if ($check.Found -and $check.Result -eq 'Red') { ", though Windows' last check says not ready" })."
+    }
+    else {
+        Write-Host "Why $Product $Version is not ready on this computer:" -ForegroundColor Cyan
+    }
+    $changed = $false
+    foreach ($problem in $problems) {
+        Write-Warn "$($problem.Name): $($problem.Found)"
+        Write-Host "    Why: $($problem.Why)"
+        Write-Host "    Solution: $($problem.Solution)"
+        if (-not $problem.Auto) { continue }
+        if ($NoQuestions) {
+            Write-Host "    This script can $($problem.AutoText): run it without -TargetVersion to be asked."
+            continue
+        }
+        $prompt = if ($problem.Confirm -eq 'y') { "    Do it now: $($problem.AutoText)? [y/N]" } else { "    Type $($problem.Confirm) to $($problem.AutoText) (Enter: no)" }
+        $answer = "$(Read-Host -Prompt $prompt)".Trim()
+        $go = if ($problem.Confirm -eq 'y') { $answer -match '^(y|yes|o|oui)$' } else { $answer -ceq $problem.Confirm }
+        if (-not $go) {
+            Write-Info 'Not done.'
+            continue
+        }
+        try {
+            # On screen only: what a fix writes must not become the target version the scripts get back.
+            & $problem.Auto $problem | Out-Host
+            $changed = $true
+        }
+        catch {
+            Write-Warn "It could not be done: $($_.Exception.Message)"
+        }
+    }
+    if ($UpgradeState.FirmwareChangeNeeded -or $UpgradeState.RestartNeeded) {
+        Write-Warn "$(if ($UpgradeState.FirmwareChangeNeeded) { 'Switch the firmware to UEFI and turn Secure Boot on' } else { 'Restart the computer' }), then run this again: Windows checks the computer again within a day."
+        return
+    }
+    $old = $check.Found -and $check.Checked -and $check.Checked -lt (Get-Date).AddDays(-7)
+    $stale = @($problems | Where-Object { $_.Found -match 'fine now|could not verify' }).Count -gt 0
+    $unexplained = $check.Result -eq 'Red' -and $problems.Count -eq 0
+    if ($NoQuestions -or -not ($changed -or $old -or $stale -or $unexplained -or -not $check.Found)) { return }
+    $when = if ($check.Checked) { "on $($check.Checked.ToString('dd/MM/yyyy HH:mm'))" } else { 'never' }
+    $answer = "$(Read-Host -Prompt "Windows last checked this computer $when. Check it again now (up to 15 minutes)? [y/N]")".Trim()
+    if ($answer -match '^(y|yes|o|oui)$') { [void](Update-UpgradeCheck) }
+}
+
+# ----------------- The target version -----------------
+
+# The check in the Windows Update scripts: when it fails, the updates go on.
+function Invoke-SafeUpgradeDoctor([string]$Version, [string]$Product, [switch]$NoQuestions) {
+    try { Invoke-UpgradeDoctor -Version $Version -Product $Product -NoQuestions:$NoQuestions }
+    catch { Write-Warn "What keeps this computer from $Product $Version could not be checked: $($_.Exception.Message)" }
+}
+
+# The target version: -TargetVersion, else asked, with the newest version the computer can take proposed. Before
+# the question, why the newest version is not ready, when it is not. $null: leave the version and the policy as they are.
+function Read-WindowsTarget($Current, [string]$Given) {
+    if (-not $Current.Client) {
+        Write-Info "$($Current.Kind) gets no new version through Windows Update: the target version is left as it is."
+        return $null
+    }
+    $policy = Get-ItemProperty -Path $targetPolicyKey -ErrorAction SilentlyContinue
+    if ($policy -and $policy.TargetReleaseVersion -eq 1 -and $policy.TargetReleaseVersionInfo) {
+        Write-Warn "A policy keeps this computer on $(if ($policy.ProductVersion) { $policy.ProductVersion } else { $Current.Product }) $($policy.TargetReleaseVersionInfo)."
+    }
+    if ($policy -and $policy.DisableOSUpgrade -eq 1) {
+        Write-Warn "A policy turns off the upgrade to a new version of Windows (DisableOSUpgrade)."
+    }
+
+    if ($Given) {
+        if ($Given -match '^\s*keep\s*$') { return $null }
+        if ($Given -notmatch '^\s*(?:(?<product>Windows \d{2})\s+)?(?<version>\d{2}H[12])\s*$') {
+            throw "-TargetVersion is a version such as 'Windows 11 25H2', '25H2' or 'keep', not '$Given'."
+        }
+        $product = if ($Matches['product']) { 'Windows ' + ($Matches['product'] -replace '\D', '') }
+        elseif ($Current.Product -eq 'Windows 10' -and $Matches['version'] -le '22H2') { 'Windows 10' }
+        elseif ((Get-ProductNumber $Current.Product) -gt 11) { $Current.Product }
+        else { 'Windows 11' }
+        $target = [pscustomobject]@{ Product = $product; Version = $Matches['version'].ToUpperInvariant(); Note = '' }
+        $target.Note = Get-TargetNote $Current $target
+        if ($target.Note -match '^not ready') { Invoke-SafeUpgradeDoctor -Version $target.Version -Product $target.Product -NoQuestions }
+        return $target
+    }
+
+    # The newest version not ready: why, the solution, and the fixes this script can make.
+    $next = Get-NextWindowsVersion $Current
+    if ($next -and $next.Product -ne 'Windows 10' -and (Get-UpgradeReadiness $next.Version) -notmatch '^ready') {
+        Invoke-SafeUpgradeDoctor -Version $next.Version -Product $next.Product
+    }
+
+    # The versions of its product and the later ones (Windows 10 22H2 and Windows 11 on Windows 10). Proposed: the first
+    # newer one the computer can take, a later product only when Windows' own check found the computer ready for it.
+    $choices = New-Object System.Collections.Generic.List[object]
+    foreach ($product in $windowsVersions.Keys) {
+        if ((Get-ProductNumber $product) -lt (Get-ProductNumber $Current.Product)) { continue }
+        foreach ($version in $windowsVersions[$product]) {
+            $choice = [pscustomobject]@{ Product = $product; Version = $version; Note = '' }
+            $choice.Note = Get-TargetNote $Current $choice
+            $choices.Add($choice)
+        }
+    }
+    if ($choices.Count -eq 0) {
+        Write-Info "This script knows no version of $($Current.Product) yet: add them to `$windowsVersions at the start of Test-UpgradeReadiness.ps1. The target version is left as it is."
+        return $null
+    }
+    $proposed = @($choices | Where-Object { (Compare-WindowsVersion $Current $_) -lt 0 -and $_.Note -notmatch '^not ready' -and ($_.Product -eq $Current.Product -or $_.Note -match '^ready') }) | Select-Object -First 1
+    if (-not $proposed) {
+        $proposed = @($choices | Where-Object { (Compare-WindowsVersion $Current $_) -eq 0 }) | Select-Object -First 1
+    }
+
+    Write-Host ''
+    Write-Host 'Target version of Windows for this computer:' -ForegroundColor Cyan
+    for ($n = 0; $n -lt $choices.Count; $n++) {
+        $choice = $choices[$n]
+        Write-Host ("  {0}. {1} {2}{3}{4}" -f ($n + 1), $choice.Product, $choice.Version, $(if ($choice.Note) { " - $($choice.Note)" }), $(if ([object]::ReferenceEquals($choice, $proposed)) { '  (proposed)' }))
+    }
+    Write-Host '  K. Keep the version and the policy as they are'
+    $default = if ($proposed) { [string]($choices.IndexOf($proposed) + 1) } else { 'K' }
+    while ($true) {
+        $answer = "$(Read-Host -Prompt "Number or K (Enter: $default)")".Trim()
+        if (-not $answer) { $answer = $default }
+        if ($answer -match '^[Kk]$') { return $null }
+        $number = 0
+        if ([int]::TryParse($answer, [ref]$number) -and $number -ge 1 -and $number -le $choices.Count) { return $choices[$number - 1] }
+        Write-Warn "Type a number from 1 to $($choices.Count), or K."
+    }
+}
+
+# Writes the target version where Windows Update reads it, so it offers that version and none other.
+function Set-WindowsTarget($Target) {
+    if ($Target.Note -match '^older') {
+        Write-Warn "$($Target.Product) $($Target.Version) is older than the version this computer has: it stays on its version, and gets no newer one."
+    }
+    if ($Target.Note -match '^not ready') {
+        Write-Warn "Windows found this computer $($Target.Note): Windows Update will probably not offer $($Target.Product) $($Target.Version)."
+    }
+    if (-not (Test-Path $targetPolicyKey)) { New-Item -Path $targetPolicyKey -Force | Out-Null }
+    New-ItemProperty -Path $targetPolicyKey -Name TargetReleaseVersion -PropertyType DWord -Value 1 -Force | Out-Null
+    New-ItemProperty -Path $targetPolicyKey -Name ProductVersion -PropertyType String -Value $Target.Product -Force | Out-Null
+    New-ItemProperty -Path $targetPolicyKey -Name TargetReleaseVersionInfo -PropertyType String -Value $Target.Version -Force | Out-Null
+    $policy = Get-ItemProperty -Path $targetPolicyKey
+    if ($policy.DisableOSUpgrade -eq 1) {
+        New-ItemProperty -Path $targetPolicyKey -Name DisableOSUpgrade -PropertyType DWord -Value 0 -Force | Out-Null
+        Write-Info "Upgrade to a new version of Windows turned on again (DisableOSUpgrade = 0)."
+    }
+    if ($policy.DeferFeatureUpdates -eq 1 -and $policy.DeferFeatureUpdatesPeriodInDays -gt 0) {
+        Write-Warn "A policy defers new versions of Windows by $($policy.DeferFeatureUpdatesPeriodInDays) days: Windows Update may not offer $($Target.Product) $($Target.Version) yet."
+    }
+    Write-Ok "Target version set: $($Target.Product) $($Target.Version)."
+    if ((Get-CimInstance -ClassName Win32_ComputerSystem).PartOfDomain) {
+        Write-Warn "This computer is in a domain: a GPO that sets the target version puts its own back at its next refresh. Change it in the GPO too; an upgrade already started goes on."
+    }
+}
+
+function New-UpdateCollection { New-Object -ComObject Microsoft.Update.UpdateColl }
+
+# Installs the target version from Windows Update itself, when the computer has an older one. On a WSUS computer
+# too: WSUS only offers a new version of Windows that was approved on it. Not while the firmware must change first.
+function Install-WindowsUpgrade($Target, $Current, $Session) {
+    if (-not $Target -or (Compare-WindowsVersion $Current $Target) -ge 0) { return }
+    if ($UpgradeState.FirmwareChangeNeeded -or $UpgradeState.RestartNeeded) {
+        Write-Warn "$($Target.Product) $($Target.Version) is not installed now: the fixes made need a restart (and the firmware switched to UEFI) first. Run this again after."
+        return
+    }
+    Write-Stage "Upgrading to $($Target.Product) $($Target.Version)"
+    $wanted = [regex]::Escape("$($Target.Product), version $($Target.Version)")
+    $offer = $null
+    try {
+        $searcher = $Session.CreateUpdateSearcher()
+        $searcher.ServerSelection = 2
+        Write-Info "Searching Windows Update for $($Target.Product) $($Target.Version)"
+        $offer = @($searcher.Search('IsInstalled=0 and IsHidden=0').Updates | Where-Object { "$($_.Title)" -match $wanted }) | Select-Object -First 1
+    }
+    catch {
+        Write-Warn "Windows Update could not be searched for the new version: $($_.Exception.Message)"
+    }
+    if (-not $offer) {
+        Write-Warn "Windows Update does not offer $($Target.Product) $($Target.Version) to this computer (not ready for it, held back by Microsoft, or the policy not read yet). Test-UpgradeReadiness.ps1 says why. To upgrade anyway: mount its ISO and run setup.exe /auto upgrade /dynamicupdate disable /eula accept"
+        return
+    }
+    try {
+        if (-not $offer.EulaAccepted) { $offer.AcceptEula() }
+        $updates = New-UpdateCollection
+        [void]$updates.Add($offer)
+        Write-Info "Downloading $($offer.Title): several GB, it can take a while"
+        $downloader = $Session.CreateUpdateDownloader()
+        $downloader.Updates = $updates
+        Write-Info ("Download Result: {0}" -f $downloader.Download().ResultCode)
+        Write-Info "Installing $($offer.Title): it can take an hour, and needs restarts after"
+        $installer = $Session.CreateUpdateInstaller()
+        $installer.ForceQuiet = $true
+        $installer.Updates = $updates
+        $result = $installer.Install()
+        Write-Info ("Install Result: {0}" -f $result.ResultCode)
+        if ($result.ResultCode -in 2, 3) { Write-Ok "$($Target.Product) $($Target.Version) installed: it is finished at the next restart." }
+        else { Write-Warn "$($Target.Product) $($Target.Version) was not installed (result $($result.ResultCode)). Try setup.exe from its ISO, which says why." }
+    }
+    catch {
+        Write-Warn "$($Target.Product) $($Target.Version) could not be installed: $($_.Exception.Message)"
+    }
+}
+
+# ----------------- Run alone -----------------
+
+if ($MyInvocation.InvocationName -ne '.') {
+    $ErrorActionPreference = 'Stop'
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if (-not $isAdmin) { throw 'Run this script from an elevated PowerShell session (Run as Administrator).' }
+    $current = Get-WindowsVersionInfo
+    Write-Info "This computer: $($current.Caption), version $($current.Version) (build $($current.Build))"
+    if (-not $current.Client) {
+        Write-Info "$($current.Kind) gets no new version through Windows Update: nothing to check."
+        return
+    }
+    $target = if ($Version) {
+        [pscustomobject]@{ Product = $(if ($current.Product -eq 'Windows 10' -and $Version -le '22H2') { 'Windows 10' } elseif ((Get-ProductNumber $current.Product) -gt 11) { $current.Product } else { 'Windows 11' }); Version = $Version.ToUpperInvariant() }
+    }
+    else { Get-NextWindowsVersion $current }
+    if (-not $target) {
+        Write-Ok "This computer has the newest version this script knows ($($current.Product) $($current.Version))."
+        return
+    }
+    Write-Info "$($target.Product) $($target.Version): $(Get-UpgradeReadiness $target.Version)"
+    Invoke-UpgradeDoctor -Version $target.Version -Product $target.Product
+    Write-Info "$($target.Product) $($target.Version) now: $(Get-UpgradeReadiness $target.Version)"
+}
