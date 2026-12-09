@@ -93,6 +93,15 @@ if ($readinessScript -and (Test-Path -LiteralPath $readinessScript)) { . $readin
 # only the chosen target installs one.
 function Test-WindowsUpgrade($Update) { return "$($Update.Title)" -match 'Windows \d{2}, version \d{2}H[12]' }
 
+# A search, download or installation with its progress (Invoke-UpdateJob of Test-UpgradeReadiness.ps1), else as before.
+function Invoke-WithProgress($Worker, [string]$Kind, [string]$Activity, [string]$Criteria) {
+    if (Get-Command Invoke-UpdateJob -ErrorAction SilentlyContinue) { return Invoke-UpdateJob -Worker $Worker -Kind $Kind -Activity $Activity -Criteria $Criteria }
+    switch ($Kind) {
+        'Search' { return $Worker.Search($Criteria) }
+        'Download' { return $Worker.Download() }
+        'Install' { return $Worker.Install() }
+    }
+}
 Assert-Admin
 $ErrorActionPreference = 'Stop'
 if ($NoReboot -and $ForceReboot) { throw "-ForceReboot and -NoReboot don't go together." }
@@ -259,7 +268,7 @@ try {
     $searchRes = $null
     for ($scan = 1; $null -eq $searchRes; $scan++) {
         try {
-            $searchRes = $searcher.Search($criteria)
+            $searchRes = Invoke-WithProgress -Worker $searcher -Kind Search -Activity "Searching WSUS for updates (scan $scan)" -Criteria $criteria
         } catch {
             if (('{0:X8}' -f $_.Exception.GetBaseException().HResult) -ne '80244010') { throw }
             if ($scan -ge $maxScans) {
@@ -286,7 +295,7 @@ try {
             Write-Info ("Downloading {0} update(s)..." -f $toDownload.Count)
             $downloader = $session.CreateUpdateDownloader()
             $downloader.Updates = $toDownload
-            $dlResult = $downloader.Download()
+            $dlResult = Invoke-WithProgress -Worker $downloader -Kind Download -Activity ("Downloading {0} update(s)" -f $toDownload.Count)
             Write-Info ("Download Result: {0}" -f $dlResult.ResultCode)
         } else {
             Write-Info "All updates already downloaded."
@@ -303,7 +312,7 @@ try {
             $installer = $session.CreateUpdateInstaller()
             $installer.ForceQuiet = $true
             $installer.Updates = $toInstall
-            $instResult = $installer.Install()
+            $instResult = Invoke-WithProgress -Worker $installer -Kind Install -Activity ("Installing {0} update(s)" -f $toInstall.Count)
             Write-Info ("Install Result: {0}" -f $instResult.ResultCode)
 
             if ($instResult.RebootRequired) {

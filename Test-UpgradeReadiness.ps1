@@ -604,33 +604,49 @@ function Format-UpgradeSize($Bytes) {
     return '{0:N0} MB' -f ($value / 1MB)
 }
 
-# The progress of a Windows Update job until it ends: a bar in the window, and a line at each 10% (or every 5
-# minutes when it does not move) for the Script Manager and the logs, which do not show the bar.
+# The progress of a Windows Update job until it ends: a bar in the window, with the update it is on when there are
+# several, and lines for the Script Manager and the logs, which do not show the bar: at each 10% (or every 5 minutes
+# when it does not move), and the title of each update when it starts on it.
 function Wait-UpdateJob($Job, [string]$Activity, [string]$Kind) {
     $start = Get-Date
     $lastStep = -1
     $lastLine = $start
+    $lastIndex = -1
+    $count = 0
+    try { $count = [int]$Job.Updates.Count } catch { }
     while (-not $Job.IsCompleted) {
         $elapsed = (Get-Date) - $start
         $percent = -1
-        $detail = ''
+        $detail = @()
+        $title = ''
         if ($Kind -ne 'Search') {
             try {
                 $progress = $Job.GetProgress()
                 $percent = [math]::Min(100, [math]::Max(0, [int]$progress.PercentComplete))
+                $index = [int]$progress.CurrentUpdateIndex
+                if ($count -gt 1) {
+                    $detail += "update $([math]::Min($index + 1, $count)) of $count"
+                    try { $title = "$($Job.Updates.Item($index).Title)" } catch { }
+                    if ($index -ne $lastIndex -and $title) {
+                        Write-Info "  $([math]::Min($index + 1, $count))/$count`: $title"
+                        $lastIndex = $index
+                    }
+                }
                 if ($Kind -eq 'Download') {
-                    $detail = switch ([int]$progress.CurrentUpdateDownloadPhase) { 1 { 'preparing' } 3 { 'verifying' } default { 'downloading' } }
-                    if ([double]$progress.TotalBytesToDownload -gt 0) { $detail += ", $(Format-UpgradeSize $progress.TotalBytesDownloaded) of $(Format-UpgradeSize $progress.TotalBytesToDownload)" }
+                    $detail += switch ([int]$progress.CurrentUpdateDownloadPhase) { 1 { 'preparing' } 3 { 'verifying' } default { 'downloading' } }
+                    if ([double]$progress.TotalBytesToDownload -gt 0) { $detail += "$(Format-UpgradeSize $progress.TotalBytesDownloaded) of $(Format-UpgradeSize $progress.TotalBytesToDownload)" }
                 }
                 else {
-                    $detail = 'installing'
+                    $detail += 'installing'
                 }
             }
             catch { }
         }
         $time = '{0:hh\:mm\:ss}' -f $elapsed
-        $status = if ($percent -ge 0) { "$percent% - $detail - $time elapsed" } else { "$time elapsed" }
-        Write-Progress -Activity $Activity -Status $status -PercentComplete $percent
+        $status = if ($percent -ge 0) { "$percent% - $($detail -join ', ') - $time elapsed" } else { "$time elapsed" }
+        $bar = @{ Activity = $Activity; Status = $status; PercentComplete = $percent }
+        if ($title) { $bar.CurrentOperation = $title }
+        Write-Progress @bar
         $step = if ($percent -ge 0) { [math]::Floor($percent / 10) } else { -1 }
         if ($step -gt $lastStep -or ((Get-Date) - $lastLine).TotalMinutes -ge 5) {
             Write-Info "$Activity`: $status"
@@ -641,7 +657,6 @@ function Wait-UpdateJob($Job, [string]$Activity, [string]$Kind) {
     }
     Write-Progress -Activity $Activity -Completed
 }
-
 # A search ($Worker: a searcher), download (a downloader) or installation (an installer) run as a job of Windows
 # Update, with its progress. When Windows Update refuses the job, as before, without progress. Stopped (Ctrl+C),
 # the job is stopped too.
