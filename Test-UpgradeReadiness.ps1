@@ -604,9 +604,53 @@ function Format-UpgradeSize($Bytes) {
     return '{0:N0} MB' -f ($value / 1MB)
 }
 
+# What Windows Update has really received, by file, from Delivery Optimization, which downloads for it: what arrives
+# while its own percentage does not move (a new version of Windows can stay at 0% a long time). $null without it.
+function Get-DownloadBytes {
+    try {
+        $files = @{}
+        foreach ($item in @(Get-DeliveryOptimizationStatus -ErrorAction Stop)) {
+            if ("$($item.PredefinedCallerApplication)" -and "$($item.PredefinedCallerApplication)" -notmatch '^WU') { continue }
+            $files["$($item.FileId)"] = [double]$item.TotalBytesDownloaded
+        }
+        return $files
+    }
+    catch {
+        return $null
+    }
+}
+
+# What the network adapters received: Windows Update downloads with BITS instead when Delivery Optimization is off.
+function Get-NetworkBytes {
+    try { return [double](@(Get-NetAdapterStatistics -ErrorAction Stop) | Measure-Object -Property ReceivedBytes -Sum).Sum }
+    catch { return $null }
+}
+
+# Why Windows Update may download nothing: on battery (it does not download a new version of Windows then), or a
+# metered connection.
+function Get-DownloadBlockers {
+    $blockers = @()
+    try {
+        if (@(Get-CimInstance -ClassName Win32_Battery -ErrorAction Stop | Where-Object { $_.BatteryStatus -in 1, 4, 5 }).Count -gt 0) {
+            $blockers += 'the computer is on battery: plug it in'
+        }
+    }
+    catch { }
+    try {
+        $network = [Windows.Networking.Connectivity.NetworkInformation, Windows.Networking.Connectivity, ContentType = WindowsRuntime]
+        $connection = $network::GetInternetConnectionProfile()
+        if ($connection -and "$($connection.GetConnectionCost().NetworkCostType)" -notin 'Unrestricted', 'Unknown') {
+            $blockers += "the connection ($($connection.ProfileName)) is metered: turn that off in Settings > Network, or allow downloads over metered connections in Windows Update > Advanced options"
+        }
+    }
+    catch { }
+    return $blockers
+}
+
 # The progress of a Windows Update job until it ends: a bar in the window, with the update it is on when there are
-# several, and lines for the Script Manager and the logs, which do not show the bar: at each 10% (or every 5 minutes
-# when it does not move), and the title of each update when it starts on it.
+# several, and lines for the Script Manager and the logs, which do not show the bar: at each 10% (or every 2 minutes
+# of a download, 5 of the rest, when it does not move), and the title of each update when it starts on it. A download
+# also shows what was really received and how fast, and says why when nothing comes.
 function Wait-UpdateJob($Job, [string]$Activity, [string]$Kind) {
     $start = Get-Date
     $lastStep = -1
@@ -614,6 +658,20 @@ function Wait-UpdateJob($Job, [string]$Activity, [string]$Kind) {
     $lastIndex = -1
     $count = 0
     try { $count = [int]$Job.Updates.Count } catch { }
+    $heartbeat = if ($Kind -eq 'Download') { 2 } else { 5 }
+    $sampled = $start
+    $doStart = $null
+    $netStart = $null
+    $received = 0.0
+    $receivedRate = 0.0
+    $netReceived = 0.0
+    $netRate = 0.0
+    $warned = $false
+    if ($Kind -eq 'Download') {
+        foreach ($blocker in @(Get-DownloadBlockers)) { Write-Warn "Windows Update may download nothing: $blocker." }
+        $doStart = Get-DownloadBytes
+        $netStart = Get-NetworkBytes
+    }
     while (-not $Job.IsCompleted) {
         $elapsed = (Get-Date) - $start
         $percent = -1
@@ -642,13 +700,45 @@ function Wait-UpdateJob($Job, [string]$Activity, [string]$Kind) {
             }
             catch { }
         }
+        # What really arrives, every 10 seconds: from Delivery Optimization, else what the network receives.
+        if ($Kind -eq 'Download' -and ((Get-Date) - $sampled).TotalSeconds -ge 10) {
+            $now = Get-Date
+            $seconds = [math]::Max(1, ($now - $sampled).TotalSeconds)
+            if ($null -ne $doStart) {
+                $files = Get-DownloadBytes
+                if ($null -ne $files) {
+                    $total = 0.0
+                    foreach ($id in $files.Keys) { $total += [math]::Max(0, $files[$id] - $(if ($doStart.ContainsKey($id)) { $doStart[$id] } else { 0 })) }
+                    $receivedRate = [math]::Max(0, $total - $received) / $seconds
+                    $received = $total
+                }
+            }
+            if ($null -ne $netStart) {
+                $current = Get-NetworkBytes
+                if ($null -ne $current) {
+                    $total = [math]::Max(0, $current - $netStart)
+                    $netRate = [math]::Max(0, $total - $netReceived) / $seconds
+                    $netReceived = $total
+                }
+            }
+            $sampled = $now
+            if (-not $warned -and $elapsed.TotalMinutes -ge 5 -and $received -lt 1MB -and ($null -eq $netStart -or $netReceived / $elapsed.TotalSeconds -lt 50KB)) {
+                $warned = $true
+                $why = @(Get-DownloadBlockers)
+                Write-Warn "Nothing received in 5 minutes: $(if ($why) { $why -join '; ' } else { 'check that Windows Update reaches the Internet (proxy, firewall), and what Settings > Windows Update says' })."
+            }
+        }
+        if ($Kind -eq 'Download') {
+            if ($received -gt 0) { $detail += "received $(Format-UpgradeSize $received) at $('{0:N1}' -f ($receivedRate / 1MB)) MB/s" }
+            elseif ($null -ne $netStart -and $netReceived -gt 0) { $detail += "network $('{0:N1}' -f ($netRate / 1MB)) MB/s" }
+        }
         $time = '{0:hh\:mm\:ss}' -f $elapsed
         $status = if ($percent -ge 0) { "$percent% - $($detail -join ', ') - $time elapsed" } else { "$time elapsed" }
         $bar = @{ Activity = $Activity; Status = $status; PercentComplete = $percent }
         if ($title) { $bar.CurrentOperation = $title }
         Write-Progress @bar
         $step = if ($percent -ge 0) { [math]::Floor($percent / 10) } else { -1 }
-        if ($step -gt $lastStep -or ((Get-Date) - $lastLine).TotalMinutes -ge 5) {
+        if ($step -gt $lastStep -or ((Get-Date) - $lastLine).TotalMinutes -ge $heartbeat) {
             Write-Info "$Activity`: $status"
             $lastStep = [math]::Max($step, $lastStep)
             $lastLine = Get-Date
