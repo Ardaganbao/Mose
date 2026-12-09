@@ -102,6 +102,19 @@ param(
     [Parameter()]
     [bool]$DeepReset = $true,
 
+    # With -ForceOnlineWU or -ForceWSUSWU: the version of Windows to go to, e.g. 'Windows 11 25H2', or keep.
+    # Asked when not given, with the newest version the computer can take proposed.
+    [Parameter()]
+    [string]$TargetVersion,
+
+    # With -ForceOnlineWU or -ForceWSUSWU: restart the computer when the updates need it, in 60 seconds, without asking.
+    [Parameter()]
+    [switch]$ForceReboot,
+
+    # With -ForceOnlineWU or -ForceWSUSWU: never restart the computer. Without either, the script asks at the end.
+    [Parameter()]
+    [switch]$NoReboot,
+
     # List the Windows Update backups those two leave, and delete them after a confirmation
     # (Clean-WU-Backup.ps1), after updating, instead of the report. As administrator.
     [Parameter()]
@@ -127,6 +140,14 @@ if ($updateTools.Count -gt 1) {
 }
 if ($WsusServer -and -not $ForceWSUSWU) {
     throw "-WsusServer goes with -ForceWSUSWU."
+}
+foreach ($name in 'TargetVersion', 'ForceReboot', 'NoReboot') {
+    if ($PSBoundParameters.ContainsKey($name) -and -not ($ForceOnlineWU -or $ForceWSUSWU)) {
+        throw "-$name goes with -ForceOnlineWU or -ForceWSUSWU."
+    }
+}
+if ($ForceReboot -and $NoReboot) {
+    throw "-ForceReboot and -NoReboot don't go together."
 }
 if ($MultiClientMode -and ($Gui -or $Keeper -or $Skills -or $ForceOnlineWU -or $ForceWSUSWU -or $CleanWUBackup -or $UpdateOnly)) {
     $with = @('Gui', 'Keeper', 'Skills', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'UpdateOnly' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" }) -join ', '
@@ -387,6 +408,7 @@ elseif (-not $Quiet) {
     Write-Host "                           Claude Code to the report site (asks for the WordPress sign-in when needed)" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -ForceOnlineWU  As administrator: switch this computer to Microsoft's updates and install them" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -ForceWSUSWU -WsusServer wsus01  As administrator: the same from a WSUS server" -ForegroundColor DarkGray
+    Write-Host "                           With -TargetVersion 'Windows 11 25H2', -ForceReboot or -NoReboot, nothing is asked" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -CleanWUBackup  As administrator: delete the Windows Update backups those two leave" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -Gui         Open the Script Manager to turn reports on/off and run them" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -UpdateOnly  Update without running anything" -ForegroundColor DarkGray
@@ -687,6 +709,15 @@ if ($CleanWUBackup) {
 
 if ($ForceOnlineWU -or $ForceWSUSWU) {
     $updateParameters = @{ DeepReset = $DeepReset }
+    if ($TargetVersion) {
+        $updateParameters.TargetVersion = $TargetVersion
+    }
+    if ($ForceReboot) {
+        $updateParameters.ForceReboot = $true
+    }
+    if ($NoReboot) {
+        $updateParameters.NoReboot = $true
+    }
     if ($WsusServer) {
         $updateParameters.WsusServer = $WsusServer
     }
