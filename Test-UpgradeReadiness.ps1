@@ -565,6 +565,128 @@ function Set-WindowsTarget($Target) {
 
 function New-UpdateCollection { New-Object -ComObject Microsoft.Update.UpdateColl }
 
+# ----------------- Progress of a search, download or installation -----------------
+
+# Windows Update calls these back from its own threads while it works. They do nothing (no PowerShell runs on those
+# threads): the progress is read from the job it returns.
+function Get-UpdateCallback {
+    if (-not ('MoseWindowsUpdate.Callback' -as [type])) {
+        Add-Type -ErrorAction Stop -TypeDefinition @"
+using System.Runtime.InteropServices;
+namespace MoseWindowsUpdate {
+    [ComImport, Guid("88AEE058-D4B0-4725-A2F1-814A67AE964C"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface ISearchCompletedCallback { void Invoke([MarshalAs(UnmanagedType.IUnknown)] object job, [MarshalAs(UnmanagedType.IUnknown)] object args); }
+    [ComImport, Guid("8C3F1CDD-6173-4591-AEBD-A56A53CA77C1"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IDownloadProgressChangedCallback { void Invoke([MarshalAs(UnmanagedType.IUnknown)] object job, [MarshalAs(UnmanagedType.IUnknown)] object args); }
+    [ComImport, Guid("77254866-9F5B-4C8E-B9E2-C77A8530D64B"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IDownloadCompletedCallback { void Invoke([MarshalAs(UnmanagedType.IUnknown)] object job, [MarshalAs(UnmanagedType.IUnknown)] object args); }
+    [ComImport, Guid("E01402D5-F8DA-43BA-A012-38894BD048F1"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IInstallationProgressChangedCallback { void Invoke([MarshalAs(UnmanagedType.IUnknown)] object job, [MarshalAs(UnmanagedType.IUnknown)] object args); }
+    [ComImport, Guid("45F4F6F3-D602-4F98-9A8A-3EFA152AD2D3"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IInstallationCompletedCallback { void Invoke([MarshalAs(UnmanagedType.IUnknown)] object job, [MarshalAs(UnmanagedType.IUnknown)] object args); }
+    [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
+    public sealed class Callback : ISearchCompletedCallback, IDownloadProgressChangedCallback, IDownloadCompletedCallback, IInstallationProgressChangedCallback, IInstallationCompletedCallback {
+        void ISearchCompletedCallback.Invoke(object job, object args) { }
+        void IDownloadProgressChangedCallback.Invoke(object job, object args) { }
+        void IDownloadCompletedCallback.Invoke(object job, object args) { }
+        void IInstallationProgressChangedCallback.Invoke(object job, object args) { }
+        void IInstallationCompletedCallback.Invoke(object job, object args) { }
+    }
+}
+"@
+    }
+    return New-Object MoseWindowsUpdate.Callback
+}
+
+function Format-UpgradeSize($Bytes) {
+    $value = [double]$Bytes
+    if ($value -ge 1GB) { return '{0:N1} GB' -f ($value / 1GB) }
+    return '{0:N0} MB' -f ($value / 1MB)
+}
+
+# The progress of a Windows Update job until it ends: a bar in the window, and a line at each 10% (or every 5
+# minutes when it does not move) for the Script Manager and the logs, which do not show the bar.
+function Wait-UpdateJob($Job, [string]$Activity, [string]$Kind) {
+    $start = Get-Date
+    $lastStep = -1
+    $lastLine = $start
+    while (-not $Job.IsCompleted) {
+        $elapsed = (Get-Date) - $start
+        $percent = -1
+        $detail = ''
+        if ($Kind -ne 'Search') {
+            try {
+                $progress = $Job.GetProgress()
+                $percent = [math]::Min(100, [math]::Max(0, [int]$progress.PercentComplete))
+                if ($Kind -eq 'Download') {
+                    $detail = switch ([int]$progress.CurrentUpdateDownloadPhase) { 1 { 'preparing' } 3 { 'verifying' } default { 'downloading' } }
+                    if ([double]$progress.TotalBytesToDownload -gt 0) { $detail += ", $(Format-UpgradeSize $progress.TotalBytesDownloaded) of $(Format-UpgradeSize $progress.TotalBytesToDownload)" }
+                }
+                else {
+                    $detail = 'installing'
+                }
+            }
+            catch { }
+        }
+        $time = '{0:hh\:mm\:ss}' -f $elapsed
+        $status = if ($percent -ge 0) { "$percent% - $detail - $time elapsed" } else { "$time elapsed" }
+        Write-Progress -Activity $Activity -Status $status -PercentComplete $percent
+        $step = if ($percent -ge 0) { [math]::Floor($percent / 10) } else { -1 }
+        if ($step -gt $lastStep -or ((Get-Date) - $lastLine).TotalMinutes -ge 5) {
+            Write-Info "$Activity`: $status"
+            $lastStep = [math]::Max($step, $lastStep)
+            $lastLine = Get-Date
+        }
+        Start-Sleep -Seconds 2
+    }
+    Write-Progress -Activity $Activity -Completed
+}
+
+# A search ($Worker: a searcher), download (a downloader) or installation (an installer) run as a job of Windows
+# Update, with its progress. When Windows Update refuses the job, as before, without progress. Stopped (Ctrl+C),
+# the job is stopped too.
+function Invoke-UpdateJob($Worker, [string]$Kind, [string]$Activity, [string]$Criteria) {
+    $job = $null
+    try {
+        $callback = Get-UpdateCallback
+        $job = switch ($Kind) {
+            'Search' { $Worker.BeginSearch($Criteria, $callback, $null) }
+            'Download' { $Worker.BeginDownload($callback, $callback, $null) }
+            'Install' { $Worker.BeginInstall($callback, $callback, $null) }
+        }
+    }
+    catch {
+        Write-Info "No progress shown ($($_.Exception.Message)): waiting for Windows Update."
+    }
+    if (-not $job) {
+        switch ($Kind) {
+            'Search' { return $Worker.Search($Criteria) }
+            'Download' { return $Worker.Download() }
+            'Install' { return $Worker.Install() }
+        }
+    }
+    try {
+        Wait-UpdateJob -Job $job -Activity $Activity -Kind $Kind
+        switch ($Kind) {
+            'Search' { return $Worker.EndSearch($job) }
+            'Download' { return $Worker.EndDownload($job) }
+            'Install' { return $Worker.EndInstall($job) }
+        }
+    }
+    finally {
+        if (-not $job.IsCompleted) {
+            Write-Progress -Activity $Activity -Completed
+            try { $job.RequestAbort() } catch { }
+        }
+        try { $job.CleanUp() } catch { }
+    }
+}
+
+function Get-UpdateResultName($Code) {
+    switch ([int]$Code) { 2 { return 'succeeded' } 3 { return 'succeeded with errors' } 4 { return 'failed' } 5 { return 'stopped' } }
+    return "result $Code"
+}
+
 # Installs the target version, when the computer has an older one: the offer of the scripts' own search (-Found, its
 # updates), else from Windows Update itself, also on a WSUS computer (WSUS only offers a new version of Windows that
 # was approved on it). A new search does not always offer it again, and can take 10 minutes. Not while the firmware
@@ -587,7 +709,8 @@ function Install-WindowsUpgrade($Target, $Current, $Session, $Found) {
             $searcher = $Session.CreateUpdateSearcher()
             $searcher.ServerSelection = 2
             Write-Info "Searching Windows Update for $($Target.Product) $($Target.Version) (it can take 10 minutes)"
-            $offer = @($searcher.Search('IsInstalled=0 and IsHidden=0').Updates | Where-Object { "$($_.Title)" -match $wanted }) | Select-Object -First 1
+            $searchResult = Invoke-UpdateJob -Worker $searcher -Kind Search -Activity "Searching Windows Update for $($Target.Product) $($Target.Version)" -Criteria 'IsInstalled=0 and IsHidden=0'
+            $offer = @($searchResult.Updates | Where-Object { "$($_.Title)" -match $wanted }) | Select-Object -First 1
         }
         catch {
             Write-Warn "Windows Update could not be searched for the new version: $($_.Exception.Message)"
@@ -601,18 +724,27 @@ function Install-WindowsUpgrade($Target, $Current, $Session, $Found) {
         if (-not $offer.EulaAccepted) { $offer.AcceptEula() }
         $updates = New-UpdateCollection
         [void]$updates.Add($offer)
-        Write-Info "Downloading $($offer.Title): several GB, it can take a while"
+        Write-Info "Step 1 of 2, download: $($offer.Title), several GB"
         $downloader = $Session.CreateUpdateDownloader()
         $downloader.Updates = $updates
-        Write-Info ("Download Result: {0}" -f $downloader.Download().ResultCode)
-        Write-Info "Installing $($offer.Title): it can take an hour, and needs restarts after"
+        $download = Invoke-UpdateJob -Worker $downloader -Kind Download -Activity "Step 1 of 2: downloading $($offer.Title)"
+        Write-Info "Download: $(Get-UpdateResultName $download.ResultCode)"
+        if ($download.ResultCode -notin 2, 3) {
+            Write-Warn "$($Target.Product) $($Target.Version) could not be downloaded: run this again (the download goes on where it stopped), or use setup.exe from its ISO."
+            return
+        }
+        Write-Info "Step 2 of 2, installation: Windows prepares the new version while it keeps running (often 30 to 60 minutes)"
         $installer = $Session.CreateUpdateInstaller()
         $installer.ForceQuiet = $true
         $installer.Updates = $updates
-        $result = $installer.Install()
-        Write-Info ("Install Result: {0}" -f $result.ResultCode)
-        if ($result.ResultCode -in 2, 3) { Write-Ok "$($Target.Product) $($Target.Version) installed: it is finished at the next restart." }
-        else { Write-Warn "$($Target.Product) $($Target.Version) was not installed (result $($result.ResultCode)). Try setup.exe from its ISO, which says why." }
+        $result = Invoke-UpdateJob -Worker $installer -Kind Install -Activity "Step 2 of 2: installing $($offer.Title)"
+        Write-Info "Installation: $(Get-UpdateResultName $result.ResultCode)"
+        if ($result.ResultCode -in 2, 3) {
+            Write-Ok "$($Target.Product) $($Target.Version) is ready: it is finished at the next restart, which takes a while (Working on updates, and several restarts). Don't turn the computer off."
+        }
+        else {
+            Write-Warn "$($Target.Product) $($Target.Version) was not installed ($(Get-UpdateResultName $result.ResultCode)). Try setup.exe from its ISO, which says why."
+        }
     }
     catch {
         Write-Warn "$($Target.Product) $($Target.Version) could not be installed: $($_.Exception.Message)"
