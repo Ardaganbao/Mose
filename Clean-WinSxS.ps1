@@ -5,7 +5,7 @@
 .DESCRIPTION
     1. DISM analyzes the store (/AnalyzeComponentStore): its real size, what can be cleaned, and whether a cleanup
        is recommended.
-    2. After a confirmation, DISM removes the versions that newer updates replaced (/StartComponentCleanup) and,
+    2. After a confirmation (with -Silent: when DISM recommends it, without a question), DISM removes the versions that newer updates replaced (/StartComponentCleanup) and,
        with /ResetBase, makes the versions installed now the base: the updates installed so far can then no longer
        be uninstalled. It often frees several GB, and takes 10 to 60 minutes.
     Each step shows its progress, and the end the space freed on C:.
@@ -17,7 +17,12 @@
     Without /ResetBase: the installed updates can still be uninstalled. It frees less.
 
 .PARAMETER Force
-    Cleans without asking.
+    Cleans without asking, even when DISM does not recommend it.
+
+.PARAMETER Silent
+    Asks nothing: DISM analyzes the store, and the script cleans it only when DISM recommends a cleanup (with
+    /ResetBase, unless -KeepUninstall). For the Script Manager's "Clean-WinSxS.ps1 -Silent", a remote session or a
+    scheduled task.
 
 .NOTES
     Run as Administrator.
@@ -28,7 +33,9 @@ param(
 
     [switch]$KeepUninstall,
 
-    [switch]$Force
+    [switch]$Force,
+
+    [switch]$Silent
 )
 
 function Write-Stage($msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
@@ -124,6 +131,17 @@ function Get-DismErrorText([int]$Code) {
     return "See $env:windir\Logs\DISM\dism.log."
 }
 
+# The analysis ends with its answer as its last "label : value" line ("Component Store Cleanup Recommended : Yes"),
+# in the language of Windows: $true or $false, $null when the word is not known.
+function Get-CleanupRecommendation([string[]]$Lines) {
+    $answers = @($Lines | Where-Object { $_ -match '\S\s+:\s*\S+\s*$' })
+    if ($answers.Count -eq 0) { return $null }
+    $value = ($answers[-1] -replace '^.*\s:\s*', '').Trim()
+    if ($value -match '^(yes|oui|ja|s[i\u00ED\u00EC]|sim|tak|da|igen|ano|evet|kyll[a\u00E4])$') { return $true }
+    if ($value -match '^(no|non|nein|nee|nej|nie|n[a\u00E3]o|nem|ne|hay[i\u0131]r|ei)$') { return $false }
+    return $null
+}
+
 # ----------------- Run -----------------
 
 if ($MyInvocation.InvocationName -ne '.') {
@@ -139,7 +157,7 @@ if ($MyInvocation.InvocationName -ne '.') {
 
     if (Test-PendingRestart) {
         Write-Warn 'Windows waits for a restart to finish installing updates: DISM does not clean the store before it. Restart first.'
-        if (-not $AnalyzeOnly -and -not $Force) {
+        if (-not $AnalyzeOnly -and -not $Force -and -not $Silent) {
             $answer = "$(Read-Host -Prompt 'Go on anyway? [y/N]')".Trim()
             if ($answer -notmatch '^(y|yes|o|oui)$') {
                 Write-Info 'Nothing was done.'
@@ -159,9 +177,21 @@ if ($MyInvocation.InvocationName -ne '.') {
         Write-Warn 'DISM says Windows must restart to finish installing updates: restart before cleaning, or the cleanup may fail or free little.'
     }
     Write-Info "Analyzed in $(Format-Elapsed $start). The size Explorer shows for WinSxS counts the files shared with Windows twice: the real size is above."
+    $recommended = Get-CleanupRecommendation $analysis.Lines
     if ($AnalyzeOnly) {
         Write-Info 'Nothing was cleaned (-AnalyzeOnly).'
         exit 0
+    }
+    if ($Silent) {
+        if ($recommended -eq $false) {
+            Write-Ok 'DISM does not recommend a cleanup: nothing was cleaned (-Silent).'
+            exit 0
+        }
+        if ($recommended) { Write-Info 'DISM recommends a cleanup: it starts without a question (-Silent).' }
+        else { Write-Info "DISM's recommendation could not be read: the cleanup starts without a question (-Silent)." }
+    }
+    elseif ($recommended -eq $false) {
+        Write-Info 'DISM does not recommend a cleanup: it would free little.'
     }
 
     Write-Stage "Step 2 of 2: cleaning the component store (DISM /StartComponentCleanup$(if (-not $KeepUninstall) { ' /ResetBase' }))"
@@ -171,7 +201,7 @@ if ($MyInvocation.InvocationName -ne '.') {
     else {
         Write-Warn 'DISM removes the versions that newer updates replaced, and makes the versions installed now the base (/ResetBase): the updates installed so far can then NO LONGER BE UNINSTALLED. This cannot be undone.'
     }
-    if (-not $Force) {
+    if (-not $Force -and -not $Silent) {
         $answer = "$(Read-Host -Prompt 'Clean the component store now (10 to 60 minutes)? [y/N]')".Trim()
         if ($answer -notmatch '^(y|yes|o|oui)$') {
             Write-Info 'Nothing was cleaned.'

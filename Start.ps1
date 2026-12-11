@@ -131,6 +131,10 @@ param(
     [Parameter()]
     [switch]$CleanWinSxS,
 
+    # With -CleanWinSxS: no question. DISM analyzes the component store, which is cleaned only when DISM recommends it.
+    [Parameter()]
+    [switch]$Silent,
+
     # Install winget (the Windows Package Manager), or update it to its latest version from GitHub
     # (Install-Winget.ps1), after updating, instead of the report. As administrator, for every user of the
     # computer; otherwise for this Windows user only.
@@ -207,6 +211,9 @@ if ($updateTools.Count -gt 1) {
 }
 if ($WsusServer -and -not $ForceWSUSWU) {
     throw "-WsusServer goes with -ForceWSUSWU."
+}
+if ($Silent -and -not $CleanWinSxS) {
+    throw "-Silent goes with -CleanWinSxS."
 }
 foreach ($name in 'TargetVersion', 'ForceReboot', 'NoReboot') {
     if ($PSBoundParameters.ContainsKey($name) -and -not ($ForceOnlineWU -or $ForceWSUSWU)) {
@@ -486,6 +493,7 @@ elseif (-not $Quiet) {
     Write-Host "  .\Start.ps1 -CleanWUBackup  As administrator: delete the Windows Update backups those two leave" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -RepairWindows  As administrator: repair Windows (DISM, then SFC)" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -CleanWinSxS  As administrator: clean the component store (DISM /ResetBase), after a confirmation" -ForegroundColor DarkGray
+    Write-Host "  .\Start.ps1 -CleanWinSxS -Silent  The same without a question, only when DISM recommends a cleanup" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -InstallWinget  Install winget or update it to its latest version (as administrator: for every user)" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -Audit     Audit a client's network, AD, servers, Microsoft 365 and domains (opens the audit window)" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -Audit -Console  The same in the terminal instead of the window" -ForegroundColor DarkGray
@@ -797,7 +805,7 @@ if ($RepairWindows) {
 }
 
 if ($CleanWinSxS) {
-    & (Join-Path $PSScriptRoot "Clean-WinSxS.ps1")
+    & (Join-Path $PSScriptRoot "Clean-WinSxS.ps1") -Silent:$Silent
     return
 }
 

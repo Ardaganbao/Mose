@@ -250,7 +250,15 @@ function Start-ScriptItem {
         }
     }
 
-    Add-Job -Label $Item.Text -Path (Join-Path $PSScriptRoot $Item.Text) -Item $Item
+    # A tool can be listed with its options, e.g. "Clean-WinSxS.ps1 -Silent".
+    $file = $Item.Text
+    $arguments = ""
+    if ($file -match '^(.+?\.ps1)\s+(.+)$') {
+        $file = $Matches[1]
+        $arguments = $Matches[2]
+    }
+
+    Add-Job -Label $Item.Text -Path (Join-Path $PSScriptRoot $file) -Arguments $arguments -Item $Item
 }
 
 Add-Button "Run selected" {
