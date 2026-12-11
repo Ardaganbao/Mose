@@ -362,6 +362,29 @@ function Add-DefenderExclusion {
     }
 }
 
+# A PowerShell 7 that works, for Veeam 13's module. Each one found is started once before it is used: an installation
+# can be damaged (one of its files missing) and crash as it starts. Throws with the reason when none works.
+function Find-PowerShell7([version]$Required) {
+    # What a damaged one writes as errors is read here, and must not stop this.
+    $ErrorActionPreference = 'Continue'
+    $found = @(@(Get-Command -Name 'pwsh.exe' -All -ErrorAction SilentlyContinue | ForEach-Object { $_.Source }) + (Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe') |
+        Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -Unique)
+    if ($found.Count -eq 0) { throw "The Veeam PowerShell module needs PowerShell $Required, which is not installed here." }
+    $problems = @()
+    foreach ($path in $found) {
+        $text = ''
+        try { $text = @(& $path -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()' 2>&1 | ForEach-Object { "$_" }) -join "`n" }
+        catch { $text = $_.Exception.Message }
+        if ($text -match '(?m)^\s*(\d+\.\d+\.\d+)(-\S+)?\s*$') {
+            if ([version]$Matches[1] -ge $Required) { return $path }
+            $problems += "$path is PowerShell $($Matches[1]), and $Required or later is needed"
+        }
+        elseif ($text -match "Could not load file or assembly '([^',]+)") { $problems += "$path crashes as it starts, its file $($Matches[1]).dll is missing or damaged" }
+        else { $problems += "$path does not start" }
+    }
+    throw "The Veeam PowerShell module needs PowerShell 7, which does not work here: $($problems -join '; '). Repair or reinstall PowerShell 7, then run this again."
+}
+
 # The Veeam PowerShell module's manifest, and the PowerShell it needs: PowerShell 7 for Veeam 13.
 function Get-VeeamModuleHost {
     $candidates = @(Get-Module -ListAvailable -Name 'Veeam.Backup.PowerShell' -ErrorAction SilentlyContinue | ForEach-Object { $_.Path })
@@ -371,10 +394,7 @@ function Get-VeeamModuleHost {
         try { $required = [version](Import-PowerShellDataFile -LiteralPath $manifest).PowerShellVersion } catch { }
         $exe = Join-Path $PSHOME 'powershell.exe'
         if ($required -and $required.Major -ge 6) {
-            $exe = @(@(Get-Command -Name 'pwsh.exe' -All -ErrorAction SilentlyContinue | ForEach-Object { $_.Source }) + (Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe') |
-                Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1)
-            if (-not $exe) { throw "The Veeam PowerShell module needs PowerShell $required, which is not installed here." }
-            $exe = $exe[0]
+            $exe = Find-PowerShell7 -Required $required
         }
         return [pscustomobject]@{ Manifest = $manifest; Exe = $exe }
     }
