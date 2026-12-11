@@ -73,6 +73,7 @@
         "Clean-WinSxS.ps1",
         "Install-Winget.ps1",
         "Update-Veeam.ps1",
+        "Update-Veeam.ps1 -Diagnose",
         "Set-VeeamAvExclusions.ps1"
     ]
 }

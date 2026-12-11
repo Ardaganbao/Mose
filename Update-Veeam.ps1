@@ -9,7 +9,7 @@
        default (12.3.2.4854 -> 12.3.2.4934). A new major version (12 -> 13) is an upgrade: only with -TargetVersion.
     2. The file, from the release's KB (KB4696, KB4738...): the patch (.exe) when this server is on the same line
        (12.3.2.x), else the full ISO (about 20 GB for Veeam 13).
-    3. Checks: free space, Veeam jobs running, a restart Windows waits for, Enterprise Manager on this server.
+    3. Checks: free space, Veeam jobs running (the ISO's setup refuses to install then), a restart Windows waits for, Enterprise Manager on this server.
     4. A configuration backup (the Configuration Backup job of Veeam), to restore the server's configuration if needed.
     5. The download from download2.veeam.com, which resumes where it stopped, and its hash (SHA-256).
     6. The installation, silent: the patch with /silent /noreboot, the ISO with Veeam.Silent.Install.exe and an
@@ -17,6 +17,7 @@
        components of the backup infrastructure (VBR_AUTO_UPGRADE=1).
     7. The build installed after it. The server is never restarted: the script says when it must be.
     Without internet on the server: the script names the file to download; give it with -IsoPath.
+    When the installation fails, the script says why, from what the setup left on the server (see -Diagnose).
     Logs: C:\ProgramData\MOSE\Update-Veeam.
 
 .PARAMETER TargetVersion
@@ -36,6 +37,11 @@
 .PARAMETER AnalyzeOnly
     Only what would be installed and the checks: nothing is downloaded or installed.
 
+.PARAMETER Diagnose
+    Why the last installation failed: Veeam's result file, the errors in the setup's logs, the Veeam services,
+    PowerShell 7 and Windows' events. Nothing is downloaded, installed or changed. Shown, and written with the setup's
+    logs to a zip file in C:\ProgramData\MOSE\Update-Veeam. Done by itself after an installation that failed.
+
 .PARAMETER SkipConfigurationBackup
     No configuration backup before the installation.
 
@@ -43,8 +49,8 @@
     Keeps the downloaded file after a successful installation (it is deleted by default).
 
 .PARAMETER Force
-    Goes on when Veeam jobs are running (the installation stops them), when Windows waits for a restart, or when
-    Enterprise Manager is on this server.
+    Goes on when Veeam jobs are running, when Windows waits for a restart, or when Enterprise Manager is on this
+    server. The setup of an ISO still refuses to install while a job runs or a restart is pending.
 
 .PARAMETER Silent
     Asks nothing: installs the newest build of the major version installed (or -TargetVersion) when every check
@@ -66,6 +72,8 @@ param(
     [string]$LicenseFile,
 
     [switch]$AnalyzeOnly,
+
+    [switch]$Diagnose,
 
     [switch]$SkipConfigurationBackup,
 
@@ -158,43 +166,103 @@ function Get-VeeamModuleHost {
     return $null
 }
 
-# Runs the Configuration Backup job of Veeam and waits for it, through the Veeam PowerShell module in its own
-# process (PowerShell 7 for Veeam 13). Returns Result (Success, Warning, Failed...) and Lines.
-function Invoke-ConfigurationBackup([string]$LogFolder) {
+# Runs a script block's text through the Veeam PowerShell module, connected to this server, in its own process
+# (PowerShell 7 for Veeam 13). Returns the lines it writes.
+function Invoke-VeeamModule([string]$LogFolder, [string]$Name, [string]$Body) {
     $module = Get-VeeamModuleHost
     if (-not $module) { throw 'The Veeam PowerShell module is not on this server.' }
-    $script = @'
-param([string]$Manifest)
-$ErrorActionPreference = 'Stop'
-Import-Module $Manifest -WarningAction SilentlyContinue
-$connect = @{ Server = 'localhost' }
-if ((Get-Command Connect-VBRServer).Parameters.ContainsKey('ForceAcceptTlsCertificate')) { $connect.ForceAcceptTlsCertificate = $true }
+    $script = @"
+param([string]`$Manifest)
+`$ErrorActionPreference = 'Stop'
+Import-Module `$Manifest -WarningAction SilentlyContinue
+`$connect = @{ Server = 'localhost' }
+if ((Get-Command Connect-VBRServer).Parameters.ContainsKey('ForceAcceptTlsCertificate')) { `$connect.ForceAcceptTlsCertificate = `$true }
 Connect-VBRServer @connect
 try {
+$Body
+}
+finally {
+    Disconnect-VBRServer -ErrorAction SilentlyContinue
+}
+"@
+    $file = Join-Path $LogFolder "$($Name)_$(Get-Date -Format 'yyyyMMdd_HHmmss').ps1"
+    Set-Content -LiteralPath $file -Value $script -Encoding UTF8
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        return @(& $module.Exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $file -Manifest $module.Manifest 2>&1 | ForEach-Object { "$_" })
+    }
+    finally {
+        $ErrorActionPreference = $previous
+        Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Runs the Configuration Backup job of Veeam and waits for it. Returns Result (Success, Warning, Failed...) and Lines.
+function Invoke-ConfigurationBackup([string]$LogFolder) {
+    $lines = @(Invoke-VeeamModule -LogFolder $LogFolder -Name 'ConfigurationBackup' -Body @'
     $job = Get-VBRConfigurationBackupJob
     if (-not $job) { throw 'This server has no Configuration Backup job.' }
     $session = Start-VBRConfigurationBackupJob
     $result = "$($session.Result)"
     if (-not $result) { $result = "$((Get-VBRConfigurationBackupJob).LastResult)" }
     "MOSE-RESULT:$result"
-}
-finally {
-    Disconnect-VBRServer -ErrorAction SilentlyContinue
-}
-'@
-    $file = Join-Path $LogFolder "ConfigurationBackup_$(Get-Date -Format 'yyyyMMdd_HHmmss').ps1"
-    Set-Content -LiteralPath $file -Value $script -Encoding UTF8
-    $previous = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        $lines = @(& $module.Exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $file -Manifest $module.Manifest 2>&1 | ForEach-Object { "$_" })
-    }
-    finally {
-        $ErrorActionPreference = $previous
-        Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
-    }
+'@)
     $result = @($lines | Where-Object { $_ -match '^MOSE-RESULT:' } | ForEach-Object { $_ -replace '^MOSE-RESULT:', '' }) | Select-Object -Last 1
     return [pscustomobject]@{ Result = "$result"; Lines = @($lines | Where-Object { $_ -notmatch '^MOSE-RESULT:' -and $_.Trim() }) }
+}
+
+# The Veeam jobs running now: the names of the sessions not ended, read through the Veeam module, and else (a module
+# that does not work, or a kind of job it does not list) the number of job processes. Empty when none runs.
+function Get-VeeamRunningJobs([string]$LogFolder) {
+    $names = @()
+    try {
+        $lines = @(Invoke-VeeamModule -LogFolder $LogFolder -Name 'RunningJobs' -Body @'
+    $state = (Get-Command Get-VBRBackupSession).Parameters['State']
+    $sessions = if ($state) {
+        $type = $state.ParameterType
+        if ($type.IsArray) { $type = $type.GetElementType() }
+        foreach ($name in @([Enum]::GetNames($type) | Where-Object { $_ -ne 'Stopped' })) { Get-VBRBackupSession -State $name }
+    }
+    else { Get-VBRBackupSession | Where-Object { "$($_.State)" -ne 'Stopped' } }
+    # Agent, tape and SureBackup jobs have their own cmdlets.
+    $others = foreach ($command in 'Get-VBRComputerBackupJobSession', 'Get-VBRTapeBackupSession', 'Get-VBRSureBackupSession') {
+        if (Get-Command $command -ErrorAction SilentlyContinue) {
+            try { & $command | Where-Object { "$($_.State)" -and "$($_.State)" -ne 'Stopped' } } catch { }
+        }
+    }
+    foreach ($session in @($sessions) + @($others)) {
+        if (-not $session) { continue }
+        $name = if ($session.JobName) { $session.JobName } else { $session.Name }
+        "MOSE-JOB:$name ($($session.State))"
+    }
+    'MOSE-END'
+'@)
+        $names = @($lines | Where-Object { $_ -match '^MOSE-JOB:' } | ForEach-Object { $_ -replace '^MOSE-JOB:', '' } | Select-Object -Unique)
+        if ($lines -notcontains 'MOSE-END') { Write-Info "The running jobs could not be read through the Veeam module: $(@($lines | Where-Object { $_ -notmatch '^MOSE-' -and $_.Trim() }) | Select-Object -First 1)" }
+    }
+    catch { Write-Info "The running jobs could not be read through the Veeam module: $($_.Exception.Message)" }
+    if ($names.Count -gt 0) { return $names }
+    $processes = @(Get-Process -Name 'Veeam.Backup.Manager' -ErrorAction SilentlyContinue)
+    if ($processes.Count -gt 0) { return @("$($processes.Count) job process(es), Veeam.Backup.Manager") }
+    return @()
+}
+
+$script:JobsAdvice = "In the Veeam console: disable every job (backup copy jobs too), let the running ones end or stop them, install, then enable the same jobs again."
+
+# Whether the installation can go on as far as the jobs are concerned. While some run: -Force goes on, -Silent stops,
+# else the script looks again each time it is asked to.
+function Confirm-NoVeeamJob([string]$LogFolder, [string]$Kind) {
+    while ($true) {
+        $running = @(Get-VeeamRunningJobs -LogFolder $LogFolder)
+        if ($running.Count -eq 0) { Write-Ok 'No Veeam job is running.'; return $true }
+        Write-Warn "Veeam jobs are running: $($running -join ', ')."
+        Write-Warn "$(if ($Kind -eq 'Iso') { "Veeam's setup refuses to install while a job runs." } else { 'The patch needs the Veeam services stopped: let the jobs end first.' }) $script:JobsAdvice"
+        if ($AnalyzeOnly) { return $true }
+        if ($Force) { Write-Info 'Going on (-Force).'; return $true }
+        if ($Silent) { return $false }
+        if (-not (Read-YesNo 'Look at the jobs again (y once none runs, N to stop here)?')) { return $false }
+    }
 }
 
 # The size of a file on a web server.
@@ -355,12 +423,16 @@ function New-UpgradeAnswerFile([string]$Template, [string]$Path, [System.Collect
 }
 
 # The text of a file another program wrote or is still writing: UTF-16 (with or without its mark), UTF-8 or the
-# system's own code page. Empty when it cannot be read.
-function Read-ProgramText([string]$Path) {
+# system's own code page. Only its end with $Last (a number of bytes). Empty when it cannot be read.
+function Read-ProgramText([string]$Path, [long]$Last = 0) {
     $bytes = New-Object byte[] 0
+    $mark = New-Object byte[] 2
     try {
         $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete')
         try {
+            [void]$stream.Read($mark, 0, 2)
+            $from = if ($Last -gt 0 -and $stream.Length -gt $Last) { $stream.Length - $Last } else { 0 }
+            $stream.Position = $from - $from % 2
             $memory = New-Object IO.MemoryStream
             $stream.CopyTo($memory)
             $bytes = $memory.ToArray()
@@ -370,7 +442,7 @@ function Read-ProgramText([string]$Path) {
     catch { return '' }
     if ($bytes.Length -eq 0) { return '' }
     # UTF-16 without its mark: every second byte of plain text is zero.
-    $utf16 = $bytes.Length -ge 2 -and (($bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) -or ($bytes[0] -ne 0 -and $bytes[1] -eq 0))
+    $utf16 = $bytes.Length -ge 2 -and (($mark[0] -eq 0xFF -and $mark[1] -eq 0xFE) -or ($mark[0] -ne 0 -and $mark[1] -eq 0))
     if ($utf16) { $text = [Text.Encoding]::Unicode.GetString($bytes, 0, $bytes.Length - $bytes.Length % 2) }
     else {
         try { $text = (New-Object Text.UTF8Encoding($false, $true)).GetString($bytes) } catch { $text = [Text.Encoding]::Default.GetString($bytes) }
@@ -448,6 +520,185 @@ function Read-SetupResult([string[]]$Folders, [datetime]$Since) {
         $result.Message = (Read-ProgramText $file[0].FullName).Trim()
     }
     return $result
+}
+
+# Why the last installation failed, from what is on this server: Veeam's result file, the errors in the setup's logs,
+# the services, PowerShell 7, Windows' events. It changes nothing. It shows what it finds, writes it to a text file, and
+# puts that file with the setup's logs in a zip file. Returns the path of the zip file, or nothing when there is none.
+function Invoke-Diagnosis([string]$LogFolder, [string]$Stamp) {
+    # One thing that cannot be read must not hide the others.
+    $ErrorActionPreference = 'Continue'
+    $report = New-Object System.Collections.Generic.List[string]
+    $findings = New-Object System.Collections.Generic.List[string]
+    # Shows a line and keeps it for the text file; a password in a log line is hidden.
+    function Add-Report([string]$Kind, [string]$Text) {
+        $Text = $Text -replace '(?i)((?:password|passwd|pwd)\w*"?\s*(?:value\s*)?[=:]\s*)("[^"]*"|\S+)', '$1***'
+        switch ($Kind) {
+            'Stage' { Write-Stage $Text; $report.Add(''); $report.Add("==> $Text") }
+            'Warn' { Write-Warn $Text; $report.Add("[!] $Text") }
+            'Ok' { Write-Ok $Text; $report.Add("[ok] $Text") }
+            'Line' { if ($Text.Length -gt 400) { $Text = "$($Text.Substring(0, 400))..." }; Write-Host "    $Text"; $report.Add("    $Text") }
+            default { Write-Info $Text; $report.Add("[*] $Text") }
+        }
+    }
+
+    Add-Report Stage 'Diagnosis: this server'
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $build = try { Get-VeeamInstalledBuild } catch { $null }
+    Add-Report Info "Veeam Backup & Replication: $(if ($build) { $build } else { 'its build could not be read' })."
+    foreach ($product in @(Get-VeeamProducts)) { Add-Report Line "$($product.Name) $($product.Version)" }
+    Add-Report Info "Windows: $([Environment]::OSVersion.Version), run by $($identity.Name), Windows PowerShell $($PSVersionTable.PSVersion)."
+    if ($identity.IsSystem) { $findings.Add("This runs as SYSTEM, and Veeam's silent setup refuses it: use an administrator's account.") }
+    $systemFree = Get-FreeSpace $env:SystemDrive
+    Add-Report Info "Free on $($env:SystemDrive) $(Format-Size $systemFree)."
+    if ($systemFree -lt 10GB) { $findings.Add("$env:SystemDrive has only $(Format-Size $systemFree) free.") }
+
+    # ---- What the setup wrote ----
+    $folders = @(@($LogFolder, (Join-Path $env:ProgramData 'Veeam\Setup\Temp')) | Where-Object { Test-Path -LiteralPath $_ })
+    $files = @($folders | ForEach-Object { Get-ChildItem -LiteralPath $_ -File -Recurse -ErrorAction SilentlyContinue } |
+        Where-Object { $_.Extension -in '.log', '.txt', '.xml' -and $_.Name -notmatch '^(answer_|Diagnose_)' } | Sort-Object -Property LastWriteTime -Descending)
+    $setupFiles = @($files | Where-Object { $_.Name -notmatch '^Update-Veeam_' })
+
+    Add-Report Stage "Diagnosis: the setup's result"
+    $result = Read-SetupResult -Folders $folders -Since ([datetime]'2000-01-01')
+    $reference = $null
+    if ($result) {
+        $reference = (Get-Item -LiteralPath $result.Path -ErrorAction SilentlyContinue).LastWriteTime
+        $meaning = if ($null -ne $result.Code -and $script:SetupErrors.ContainsKey($result.Code)) { $script:SetupErrors[$result.Code] } else { '' }
+        Add-Report Info "$($result.Path)$(if ($reference) { ", written $($reference.ToString('yyyy-MM-dd HH:mm'))" })"
+        Add-Report Info "Code: $(if ($null -ne $result.Code) { $result.Code } else { 'none' }). $meaning"
+        foreach ($line in ("$($result.Message)" -split '\r?\n')) { if ($line.Trim()) { Add-Report Line $line.Trim() } }
+        if ($null -eq $result.Code -or $result.Code -notin 0, 1, 2) {
+            $findings.Add("Veeam's setup says$(if ($null -ne $result.Code) { " (code $($result.Code))" }): $(if ($result.Message) { ("$($result.Message)" -split '\r?\n' | Where-Object { $_.Trim() }) -join ' / ' } else { $meaning })")
+        }
+    }
+    else {
+        Add-Report Warn "No result file (UnattendedInstallationResult_*.xml) in $($folders -join ' or ')."
+
+    }
+
+    # ---- The errors in the logs of that run ----
+    Add-Report Stage "Diagnosis: the errors in the setup's logs"
+    if (-not $reference -and $setupFiles.Count -gt 0) { $reference = $setupFiles[0].LastWriteTime }
+    $recent = @($setupFiles | Where-Object { $_.LastWriteTime -ge $reference.AddHours(-3) })
+    $logFiles = @($recent | Where-Object { $_.Name -notlike 'UnattendedInstallationResult_*' })
+    if ($logFiles.Count -eq 0) {
+        Add-Report Warn "No setup log in $($folders -join ' or ')."
+        if (-not $result) { $findings.Add("Veeam's setup left no result file and no log here: it never started, or it ran on another server.") }
+    }
+    $setupError = ''
+    $errorPattern = '(?i)(\berror\b|\bfail(ed|ure|s)?\b|exception|\bfatal\b|\bunable to\b|\bcould not\b|\bcannot\b|\bdenied\b|\breturn value 3\b|\bnot (satisfied|supported|met|valid)\b)'
+    $noisePattern = '(?i)(\b0 errors?\b|\berrors?( code)?\s*[:=]\s*0\b|error status: 0\b|^\s*Property\(|ErrorDialog|without errors?\b|no errors?\b)'
+    $shownFiles = 0
+    $stoppedByJobs = "$($result.Message)" -match '(?i)jobs are still running'
+    foreach ($log in $logFiles) {
+        $seen = @{}
+        $found = @(foreach ($line in ((Read-ProgramText $log.FullName -Last 5MB) -split '\r?\n')) {
+                if ($line -notmatch $errorPattern -or $line -match $noisePattern) { continue }
+                # The same error again, at another time: once is enough.
+                $key = $line -replace '[\d:.,/\-\[\]]+', ''
+                if (-not $seen.ContainsKey($key)) { $seen[$key] = $true; $line.Trim() }
+            })
+        if ($found.Count -eq 0) { continue }
+        if (@($found -match '(?i)jobs are still running').Count -gt 0) { $stoppedByJobs = $true }
+        # The first error of Veeam's own log ("[date][Error] ...") is the cause; the next ones follow from it.
+        if (-not $setupError) { $setupError = "$(@($found | Where-Object { $_ -match '\]\s*\[Error\]' }) | Select-Object -First 1)" -replace '^.*?\[Error\]\s*', '' }
+        $shownFiles++
+        if ($shownFiles -gt 8) { continue }
+        Add-Report Info "$($log.FullName) ($($found.Count) different$(if ($found.Count -gt 12) { ', the last 12' })):"
+        foreach ($line in @($found | Select-Object -Last 12)) { Add-Report Line $line }
+    }
+    if ($shownFiles -gt 8) { Add-Report Info "$($shownFiles - 8) more log(s) with errors are in the zip file." }
+    if ($logFiles.Count -gt 0) {
+        if ($shownFiles -eq 0) { Add-Report Info "No error line in the $($logFiles.Count) log(s) of that run." }
+        Add-Report Info "The end of the newest log, $($logFiles[0].FullName):"
+        foreach ($line in @((Read-ProgramText $logFiles[0].FullName -Last 1MB) -split '\r?\n' | Where-Object { $_.Trim() } | Select-Object -Last 25)) { Add-Report Line $line }
+    }
+
+    if (-not $result -and $setupError) { $findings.Insert(0, "Veeam's setup log says: $setupError") }
+
+    # ---- What can stop the setup ----
+    Add-Report Stage 'Diagnosis: services, PowerShell 7, restart, programs open'
+    $services = @(Get-Service -Name 'Veeam*', 'postgresql*', 'MSSQL*' -ErrorAction SilentlyContinue)
+    $stopped = @($services | Where-Object { "$($_.StartType)" -eq 'Automatic' -and "$($_.Status)" -ne 'Running' })
+    foreach ($service in $services) { Add-Report Line "$($service.Status)  $($service.Name)  ($($service.StartType))" }
+    if ($stopped.Count -gt 0) { $findings.Add("$($stopped.Count) automatic service(s) not running: $(($stopped | ForEach-Object { $_.Name }) -join ', '). Until the Veeam ones run, no backup runs: start them, or restart the server.") }
+    elseif ($services.Count -gt 0) { Add-Report Ok 'Every automatic Veeam and database service runs.' }
+    try { Add-Report Ok "PowerShell 7 works: $(Find-PowerShell7 -Required ([version]'7.0'))" }
+    catch {
+        # Only Veeam 13 and later need it.
+        if ($build -and ([version]"$build").Major -lt 13) { Add-Report Info 'No PowerShell 7 that works here: this Veeam version does not need it.' }
+        else { Add-Report Warn $_.Exception.Message; $findings.Add($_.Exception.Message) }
+    }
+    $pending = @(Get-PendingRestart)
+    if ($pending.Count -gt 0) { Add-Report Warn "Windows waits for a restart: $($pending -join ', ')."; $findings.Add('Windows waits for a restart: restart the server, then install again.') }
+    else { Add-Report Ok 'Windows waits for no restart.' }
+    $renames = @((Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name 'PendingFileRenameOperations' -ErrorAction SilentlyContinue).PendingFileRenameOperations | Where-Object { "$_".Trim() })
+    if ($renames.Count -gt 0) { Add-Report Info "$($renames.Count) file(s) to replace or delete at the next restart, the first: $($renames[0])" }
+    $jobs = @(Get-VeeamRunningJobs -LogFolder $LogFolder)
+    if ($jobs.Count -gt 0) { Add-Report Warn "Veeam jobs running now: $($jobs -join ', ')." } else { Add-Report Ok 'No Veeam job runs now.' }
+    if ($jobs.Count -gt 0 -or $stoppedByJobs) { $findings.Insert([Math]::Min(1, $findings.Count), "$(if ($stoppedByJobs) { 'The setup stopped because Veeam jobs were running' } else { 'Veeam jobs are running, and the setup refuses to install then' }). $script:JobsAdvice") }
+    $consoles = @(Get-Process -Name 'Veeam.Backup.Shell' -ErrorAction SilentlyContinue)
+    if ($consoles.Count -gt 0) { Add-Report Warn 'The Veeam console is open on this server.'; $findings.Add('The Veeam console is open on this server: close it, in every session.') }
+
+    # ---- Windows' events ----
+    Add-Report Stage "Diagnosis: Windows' events"
+    $since = if ($reference) { $reference.AddHours(-3) } else { (Get-Date).AddDays(-1) }
+    $events = @(
+        Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'MsiInstaller'; Level = 1, 2; StartTime = $since } -MaxEvents 50 -ErrorAction SilentlyContinue
+        # An installation that ended (1033): its fourth value is its exit code.
+        Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'MsiInstaller'; Id = 1033; StartTime = $since } -MaxEvents 200 -ErrorAction SilentlyContinue |
+            Where-Object { $_.Properties.Count -gt 3 -and "$($_.Properties[3].Value)" -notin '0', '3010' }
+        foreach ($provider in 'Application Error', '.NET Runtime') {
+            Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = $provider; Level = 1, 2; StartTime = $since } -MaxEvents 50 -ErrorAction SilentlyContinue |
+                Where-Object { "$($_.Message)" -match '(?i)veeam|pwsh|powershell|postgres|setup' }
+        }
+    )
+    if ($events.Count -eq 0) { Add-Report Info "No installer error or crash since $($since.ToString('yyyy-MM-dd HH:mm'))." }
+    foreach ($entry in @($events | Sort-Object -Property TimeCreated | Select-Object -Last 15)) {
+        $message = (@("$($entry.Message)" -split '\r?\n' | Where-Object { $_.Trim() } | Select-Object -First 4 | ForEach-Object { $_.Trim() }) -join ' ')
+        Add-Report Line "$($entry.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')) $($entry.ProviderName) $($entry.Id): $message"
+    }
+
+    Add-Report Stage 'Diagnosis: what to look at first'
+    if ($findings.Count -eq 0) { Add-Report Info 'Nothing stands out: read the errors of the logs above.' }
+    foreach ($finding in $findings) { Add-Report Warn $finding }
+
+    # ---- The files ----
+    $textFile = Join-Path $LogFolder "Diagnose_$Stamp.txt"
+    $zip = Join-Path $LogFolder "Diagnose_$Stamp.zip"
+    $folder = Join-Path $LogFolder "Diagnose_$Stamp"
+    Set-Content -LiteralPath $textFile -Value $report -Encoding UTF8
+    try {
+        New-Item -ItemType Directory -Path $folder -Force -ErrorAction Stop | Out-Null
+        Copy-Item -LiteralPath $textFile -Destination $folder -ErrorAction Stop
+        $number = 0
+        foreach ($file in @($recent) + @($files | Where-Object { $_.Name -match '^Update-Veeam_' } | Select-Object -First 3)) {
+            if ($file.Length -gt 100MB) { continue }
+            $number++
+            # Read shared: a log may still be open (this run's own transcript is).
+            try {
+                $source = [IO.File]::Open($file.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete')
+                try {
+                    $copy = [IO.File]::Create((Join-Path $folder ('{0:00}_{1}' -f $number, $file.Name)))
+                    try { $source.CopyTo($copy) } finally { $copy.Dispose() }
+                }
+                finally { $source.Dispose() }
+            }
+            catch { Write-Info "$($file.FullName) could not be read: $($_.Exception.Message)" }
+        }
+        Compress-Archive -Path (Join-Path $folder '*') -DestinationPath $zip -Force -ErrorAction Stop
+        Write-Info "Written to $textFile"
+        Write-Info "With the setup's logs, for Veeam support: $zip (it names servers and accounts: send it only to people who may see them)."
+    }
+    catch {
+        Write-Warn "The zip file could not be written ($($_.Exception.Message)). The diagnosis is in $textFile"
+        $zip = $null
+    }
+    finally {
+        Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    return $zip
 }
 
 # The update itself (see the description at the top). Returns the exit code: 0 when Veeam is up to date or was
@@ -600,12 +851,7 @@ function Invoke-VeeamUpdate([string]$LogFolder, [string]$Stamp) {
             $stop = $true
         }
     }
-    $jobs = @(Get-Process -Name 'Veeam.Backup.Manager' -ErrorAction SilentlyContinue)
-    if ($jobs.Count -gt 0) {
-        Write-Warn "$($jobs.Count) Veeam job process(es) running (Veeam.Backup.Manager): the installation stops the Veeam services, and with them the jobs."
-        if (-not $AnalyzeOnly -and -not $stop -and -not (Confirm-GoOn 'Go on, and stop the running jobs?')) { $stop = $true }
-    }
-    else { Write-Ok 'No Veeam job is running.' }
+    if (-not $stop -and -not (Confirm-NoVeeamJob -LogFolder $LogFolder -Kind $kind)) { $stop = $true }
     $pending = @(Get-PendingRestart)
     if ($pending.Count -gt 0) {
         Write-Warn "Windows waits for a restart ($($pending -join ', ')): Veeam's setup does not start before it. Restart the server first."
@@ -694,6 +940,13 @@ function Invoke-VeeamUpdate([string]$LogFolder, [string]$Stamp) {
         }
     }
 
+    # A job may have started during the configuration backup and the download.
+    Write-Info 'Looking at the running jobs again, before the installation.'
+    if (-not (Confirm-NoVeeamJob -LogFolder $LogFolder -Kind $kind)) {
+        Write-Warn "Nothing was installed. The next run uses the file already here: $file"
+        return 1
+    }
+
     # ---- 6. Installation ----
     Write-Stage "Step 5: installing $(Split-Path -Leaf $file) (often 15 to 60 minutes; the Veeam services stop meanwhile)"
     $installStart = Get-Date
@@ -776,6 +1029,9 @@ function Invoke-VeeamUpdate([string]$LogFolder, [string]$Stamp) {
     if ($needsRestart -or @(Get-PendingRestart).Count -gt 0) {
         Write-Warn 'Restart the server to finish the installation (this script never restarts it).'
     }
+    if ($exitCode -ne 0) {
+        try { $null = Invoke-Diagnosis -LogFolder $LogFolder -Stamp $Stamp } catch { Write-Warn "The diagnosis stopped: $($_.Exception.Message)" }
+    }
     return $exitCode
 }
 
@@ -796,7 +1052,11 @@ if ($MyInvocation.InvocationName -ne '.') {
     try { Start-Transcript -LiteralPath (Join-Path $logs "Update-Veeam_$runStamp.log") | Out-Null; $transcript = $true } catch { }
     $exitCode = 1
     try {
-        $exitCode = @(Invoke-VeeamUpdate -LogFolder $logs -Stamp $runStamp)[-1]
+        if ($Diagnose) {
+            $null = Invoke-Diagnosis -LogFolder $logs -Stamp $runStamp
+            $exitCode = 0
+        }
+        else { $exitCode = @(Invoke-VeeamUpdate -LogFolder $logs -Stamp $runStamp)[-1] }
     }
     catch {
         Write-Warn $_.Exception.Message

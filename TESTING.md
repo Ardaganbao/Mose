@@ -59,12 +59,14 @@ What no test on one computer can show. Tick each item, note what went wrong in t
 
 ## Update Veeam
 
-`Update-Veeam.ps1` was tested on 2026-12-11 with Veeam's real KB pages (KB2680, KB4696, KB4738) and with Veeam, the download and the installer stood in: the file chosen, the checks, the answer file, the order of the steps and the exit codes (71 checks), and a download interrupted then resumed from a local web server. What only a real Veeam server can show:
+`Update-Veeam.ps1` was tested on 2026-12-11 with Veeam's real KB pages (KB2680, KB4696, KB4738) and with Veeam, the download and the installer stood in: the file chosen, the checks, the answer file, the order of the steps and the exit codes (93 checks), the diagnosis of a failed run on the log of a real one, and a download interrupted then resumed from a local web server. What only a real Veeam server can show:
 
 - [ ] `-AnalyzeOnly` on a 12.3.2 server and on a 13.x server: the build read, the target and the file named are right.
 - [ ] A 12.3.2 patch (.exe) installed with `-Silent`: the configuration backup ran first (its result read), the build after it is the new one, the components upgraded.
 - [ ] A 13.x ISO upgrade: the ISO mounted, the answer file accepted (no error 102 or 105), the setup's result file read, the ISO dismounted.
 - [ ] Veeam jobs running and a pending restart stop a `-Silent` run; a failed configuration backup too.
+- [ ] The running jobs named by the script are the ones the console shows (backup, copy, agent, tape), and the ISO setup no longer answers "Some jobs are still running".
+- [ ] `-Diagnose` after a failed run: the cause comes first, and the zip file holds the setup's logs.
 - [ ] A server without Internet: the file given with `-IsoPath`.
 
 ## Veeam antivirus exclusions
