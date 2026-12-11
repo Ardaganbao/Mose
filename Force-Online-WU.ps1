@@ -24,6 +24,10 @@
   it and the policy as they are. Asked when not given, with the newest version the computer can take proposed.
   It replaces the target version a GPO may set (e.g. 21H2), and upgrades the computer when it is older.
 
+.PARAMETER Silent
+  Asks nothing: the target version is the one proposed (unless -TargetVersion), the fixes of Test-UpgradeReadiness.ps1
+  asked with [y/N] are made, and the computer is not restarted (unless -ForceReboot).
+
 .NOTES
   - Run as Administrator.
   - Tested on Windows 10/11 and Server 2016+.
@@ -36,7 +40,8 @@ param(
     [bool]$DeepReset = $true,
     [bool]$ForceReboot = $false,
     [switch]$NoReboot,
-    [string]$TargetVersion
+    [string]$TargetVersion,
+    [switch]$Silent
 )
 
 # ----------------- Helpers -----------------
@@ -61,9 +66,9 @@ function Start-UpdateTask($name) {
 
 # ----------------- Windows version -----------------
 # The target version of Windows, and why a version is not ready with its solution and fixes: Test-UpgradeReadiness.ps1,
-# next to this script (also a tool of its own).
+# next to this script (also a tool of its own). Its param block sets $Silent here: given on, so it stays this one's.
 $readinessScript = if ($PSScriptRoot) { Join-Path $PSScriptRoot 'Test-UpgradeReadiness.ps1' } else { '' }
-if ($readinessScript -and (Test-Path -LiteralPath $readinessScript)) { . $readinessScript }
+if ($readinessScript -and (Test-Path -LiteralPath $readinessScript)) { . $readinessScript -Silent:$Silent }
 
 # The update of a new version of Windows ("Windows 11, version 25H2", "Feature update to Windows 10, version 22H2"):
 # only the chosen target installs one.
@@ -96,7 +101,7 @@ try {
     if (Get-Command Read-WindowsTarget -ErrorAction SilentlyContinue) {
         $currentWindows = Get-WindowsVersionInfo
         Write-Info "This computer: $($currentWindows.Caption), version $($currentWindows.Version) (build $($currentWindows.Build))"
-        $windowsTarget = Read-WindowsTarget -Current $currentWindows -Given $TargetVersion
+        $windowsTarget = Read-WindowsTarget -Current $currentWindows -Given $TargetVersion -Silent:$Silent
         if ($windowsTarget) { Set-WindowsTarget $windowsTarget } else { Write-Info "Target version left as it is." }
     }
     else {
@@ -277,10 +282,11 @@ try {
     $firmwareFirst = $UpgradeState -and $UpgradeState.FirmwareChangeNeeded
     if ($firmwareFirst) { Write-Warn "Not restarted: switch the firmware to UEFI (and turn Secure Boot on) first, or Windows will not start." }
 
-    # -ForceReboot restarts, -NoReboot (or -ForceReboot $false) doesn't; without either, the question is asked.
+    # -ForceReboot restarts, -NoReboot (or -ForceReboot $false) doesn't; without either, the question is asked
+    # (with -Silent, not restarted).
     $restart = $false
     if ($rebootRequired -and -not $firmwareFirst -and -not $NoReboot -and -not ($PSBoundParameters.ContainsKey('ForceReboot') -and -not $ForceReboot)) {
-        $restart = $ForceReboot -or ("$(Read-Host -Prompt 'A restart is needed to finish. Restart in 60 seconds? [y/N]')".Trim() -match '^(y|yes|o|oui)$')
+        $restart = $ForceReboot -or (-not $Silent -and ("$(Read-Host -Prompt 'A restart is needed to finish. Restart in 60 seconds? [y/N]')".Trim() -match '^(y|yes|o|oui)$'))
     }
     if ($restart) {
         Write-Warn "Rebooting in 60 seconds to complete update installation..."

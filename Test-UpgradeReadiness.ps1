@@ -16,13 +16,20 @@
 .PARAMETER Version
     Run alone: the version to check, e.g. '25H2'. Default: the newest one this script knows that is newer than the computer's.
 
+.PARAMETER Silent
+    Asks nothing: the fixes asked with [y/N] are made (TPM prepared, C: extended, old Windows Update backups deleted,
+    Windows' check run again); the MBR2GPT conversion, asked with a word to type, is only said.
+
 .NOTES
     Run as Administrator.
 #>
-# Loaded by the Windows Update scripts, this param block sets $Version in their scope: they must not use a $Version of their own.
+# Loaded by the Windows Update scripts, this param block sets $Version and $Silent in their scope: they must not use a
+# $Version of their own, and pass their -Silent on when they load it.
 [CmdletBinding()]
 param(
-    [string]$Version
+    [string]$Version,
+
+    [switch]$Silent
 )
 
 # Run alone, the messages of the Windows Update scripts.
@@ -405,8 +412,9 @@ function Get-UpgradeProblems([string]$Version) {
 }
 
 # Says why a version is not ready, with the solution, and makes the fixes this script can, after a confirmation.
-# -NoQuestions (a target version given): only says it. Then offers to have Windows check again.
-function Invoke-UpgradeDoctor([string]$Version, [string]$Product, [switch]$NoQuestions) {
+# -NoQuestions (a target version given): only says it. Then offers to have Windows check again. -Silent: makes the
+# fixes asked with [y/N] and has Windows check again without a question, and only says the ones asked with a word.
+function Invoke-UpgradeDoctor([string]$Version, [string]$Product, [switch]$NoQuestions, [switch]$Silent) {
     $problems = Get-UpgradeProblems $Version
     $check = Get-AppraiserResult $Version
     Write-Host ''
@@ -422,13 +430,23 @@ function Invoke-UpgradeDoctor([string]$Version, [string]$Product, [switch]$NoQue
         Write-Host "    Why: $($problem.Why)"
         Write-Host "    Solution: $($problem.Solution)"
         if (-not $problem.Auto) { continue }
-        if ($NoQuestions) {
+        if ($Silent -and $problem.Confirm -eq 'y') {
+            Write-Host "    Done without a question (-Silent): $($problem.AutoText)."
+            $go = $true
+        }
+        elseif ($Silent) {
+            Write-Host "    This script can $($problem.AutoText), but not silently: run it without -Silent and type $($problem.Confirm)."
+            continue
+        }
+        elseif ($NoQuestions) {
             Write-Host "    This script can $($problem.AutoText): run it without -TargetVersion to be asked."
             continue
         }
-        $prompt = if ($problem.Confirm -eq 'y') { "    Do it now: $($problem.AutoText)? [y/N]" } else { "    Type $($problem.Confirm) to $($problem.AutoText) (Enter: no)" }
-        $answer = "$(Read-Host -Prompt $prompt)".Trim()
-        $go = if ($problem.Confirm -eq 'y') { $answer -match '^(y|yes|o|oui)$' } else { $answer -ceq $problem.Confirm }
+        else {
+            $prompt = if ($problem.Confirm -eq 'y') { "    Do it now: $($problem.AutoText)? [y/N]" } else { "    Type $($problem.Confirm) to $($problem.AutoText) (Enter: no)" }
+            $answer = "$(Read-Host -Prompt $prompt)".Trim()
+            $go = if ($problem.Confirm -eq 'y') { $answer -match '^(y|yes|o|oui)$' } else { $answer -ceq $problem.Confirm }
+        }
         if (-not $go) {
             Write-Info 'Not done.'
             continue
@@ -449,8 +467,13 @@ function Invoke-UpgradeDoctor([string]$Version, [string]$Product, [switch]$NoQue
     $old = $check.Found -and $check.Checked -and $check.Checked -lt (Get-Date).AddDays(-7)
     $stale = @($problems | Where-Object { $_.Found -match 'fine now|could not verify' }).Count -gt 0
     $unexplained = $check.Result -eq 'Red' -and $problems.Count -eq 0
-    if ($NoQuestions -or -not ($changed -or $old -or $stale -or $unexplained -or -not $check.Found)) { return }
+    if (($NoQuestions -and -not $Silent) -or -not ($changed -or $old -or $stale -or $unexplained -or -not $check.Found)) { return }
     $when = if ($check.Checked) { "on $($check.Checked.ToString('dd/MM/yyyy HH:mm'))" } else { 'never' }
+    if ($Silent) {
+        Write-Info "Windows last checked this computer $when`: checked again without a question (-Silent)."
+        [void](Update-UpgradeCheck)
+        return
+    }
     $answer = "$(Read-Host -Prompt "Windows last checked this computer $when. Check it again now (up to 15 minutes)? [y/N]")".Trim()
     if ($answer -match '^(y|yes|o|oui)$') { [void](Update-UpgradeCheck) }
 }
@@ -458,14 +481,15 @@ function Invoke-UpgradeDoctor([string]$Version, [string]$Product, [switch]$NoQue
 # ----------------- The target version -----------------
 
 # The check in the Windows Update scripts: when it fails, the updates go on.
-function Invoke-SafeUpgradeDoctor([string]$Version, [string]$Product, [switch]$NoQuestions) {
-    try { Invoke-UpgradeDoctor -Version $Version -Product $Product -NoQuestions:$NoQuestions }
+function Invoke-SafeUpgradeDoctor([string]$Version, [string]$Product, [switch]$NoQuestions, [switch]$Silent) {
+    try { Invoke-UpgradeDoctor -Version $Version -Product $Product -NoQuestions:$NoQuestions -Silent:$Silent }
     catch { Write-Warn "What keeps this computer from $Product $Version could not be checked: $($_.Exception.Message)" }
 }
 
-# The target version: -TargetVersion, else asked, with the newest version the computer can take proposed. Before
-# the question, why the newest version is not ready, when it is not. $null: leave the version and the policy as they are.
-function Read-WindowsTarget($Current, [string]$Given) {
+# The target version: -TargetVersion, else asked, with the newest version the computer can take proposed (-Silent:
+# taken without a question). Before the question, why the newest version is not ready, when it is not. $null: leave
+# the version and the policy as they are.
+function Read-WindowsTarget($Current, [string]$Given, [switch]$Silent) {
     if (-not $Current.Client) {
         Write-Info "$($Current.Kind) gets no new version through Windows Update: the target version is left as it is."
         return $null
@@ -489,14 +513,14 @@ function Read-WindowsTarget($Current, [string]$Given) {
         else { 'Windows 11' }
         $target = [pscustomobject]@{ Product = $product; Version = $Matches['version'].ToUpperInvariant(); Note = '' }
         $target.Note = Get-TargetNote $Current $target
-        if ($target.Note -match '^not ready') { Invoke-SafeUpgradeDoctor -Version $target.Version -Product $target.Product -NoQuestions }
+        if ($target.Note -match '^not ready') { Invoke-SafeUpgradeDoctor -Version $target.Version -Product $target.Product -NoQuestions -Silent:$Silent }
         return $target
     }
 
     # The newest version not ready: why, the solution, and the fixes this script can make.
     $next = Get-NextWindowsVersion $Current
     if ($next -and $next.Product -ne 'Windows 10' -and (Get-UpgradeReadiness $next.Version) -notmatch '^ready') {
-        Invoke-SafeUpgradeDoctor -Version $next.Version -Product $next.Product
+        Invoke-SafeUpgradeDoctor -Version $next.Version -Product $next.Product -Silent:$Silent
     }
 
     # The versions of its product and the later ones (Windows 10 22H2 and Windows 11 on Windows 10). Proposed: the first
@@ -526,6 +550,14 @@ function Read-WindowsTarget($Current, [string]$Given) {
         Write-Host ("  {0}. {1} {2}{3}{4}" -f ($n + 1), $choice.Product, $choice.Version, $(if ($choice.Note) { " - $($choice.Note)" }), $(if ([object]::ReferenceEquals($choice, $proposed)) { '  (proposed)' }))
     }
     Write-Host '  K. Keep the version and the policy as they are'
+    if ($Silent) {
+        if ($proposed) {
+            Write-Info "Taken without a question (-Silent): $($proposed.Product) $($proposed.Version), the one proposed."
+            return $proposed
+        }
+        Write-Info 'Kept without a question (-Silent): the version and the policy stay as they are.'
+        return $null
+    }
     $default = if ($proposed) { [string]($choices.IndexOf($proposed) + 1) } else { 'K' }
     while ($true) {
         $answer = "$(Read-Host -Prompt "Number or K (Enter: $default)")".Trim()
@@ -881,6 +913,6 @@ if ($MyInvocation.InvocationName -ne '.') {
         return
     }
     Write-Info "$($target.Product) $($target.Version): $(Get-UpgradeReadiness $target.Version)"
-    Invoke-UpgradeDoctor -Version $target.Version -Product $target.Product
+    Invoke-UpgradeDoctor -Version $target.Version -Product $target.Product -Silent:$Silent
     Write-Info "$($target.Product) $($target.Version) now: $(Get-UpgradeReadiness $target.Version)"
 }

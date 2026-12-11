@@ -131,7 +131,8 @@ param(
     [Parameter()]
     [switch]$CleanWinSxS,
 
-    # With -CleanWinSxS: no question. DISM analyzes the component store, which is cleaned only when DISM recommends it.
+    # With -ForceOnlineWU, -ForceWSUSWU, -CleanWUBackup, -RepairWindows, -CleanWinSxS or -InstallWinget: the tool asks
+    # nothing, it checks and fixes what it can (each tool says how; README, "Silent runs").
     [Parameter()]
     [switch]$Silent,
 
@@ -212,8 +213,8 @@ if ($updateTools.Count -gt 1) {
 if ($WsusServer -and -not $ForceWSUSWU) {
     throw "-WsusServer goes with -ForceWSUSWU."
 }
-if ($Silent -and -not $CleanWinSxS) {
-    throw "-Silent goes with -CleanWinSxS."
+if ($Silent -and $updateTools.Count -eq 0) {
+    throw "-Silent goes with -ForceOnlineWU, -ForceWSUSWU, -CleanWUBackup, -RepairWindows, -CleanWinSxS or -InstallWinget."
 }
 foreach ($name in 'TargetVersion', 'ForceReboot', 'NoReboot') {
     if ($PSBoundParameters.ContainsKey($name) -and -not ($ForceOnlineWU -or $ForceWSUSWU)) {
@@ -493,8 +494,8 @@ elseif (-not $Quiet) {
     Write-Host "  .\Start.ps1 -CleanWUBackup  As administrator: delete the Windows Update backups those two leave" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -RepairWindows  As administrator: repair Windows (DISM, then SFC)" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -CleanWinSxS  As administrator: clean the component store (DISM /ResetBase), after a confirmation" -ForegroundColor DarkGray
-    Write-Host "  .\Start.ps1 -CleanWinSxS -Silent  The same without a question, only when DISM recommends a cleanup" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -InstallWinget  Install winget or update it to its latest version (as administrator: for every user)" -ForegroundColor DarkGray
+    Write-Host "  .\Start.ps1 -RepairWindows -Silent  Any of these tools without a question: it checks, then fixes what it can" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -Audit     Audit a client's network, AD, servers, Microsoft 365 and domains (opens the audit window)" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -Audit -Console  The same in the terminal instead of the window" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -Audit -AddSubnet 10.0.20.0/24  The audit's options (see Audit.ps1) work here too" -ForegroundColor DarkGray
@@ -795,12 +796,12 @@ if ($Skills) {
 }
 
 if ($CleanWUBackup) {
-    & (Join-Path $PSScriptRoot "Clean-WU-Backup.ps1")
+    & (Join-Path $PSScriptRoot "Clean-WU-Backup.ps1") -Silent:$Silent
     return
 }
 
 if ($RepairWindows) {
-    & (Join-Path $PSScriptRoot "Repair-Windows.ps1")
+    & (Join-Path $PSScriptRoot "Repair-Windows.ps1") -Silent:$Silent
     return
 }
 
@@ -810,7 +811,7 @@ if ($CleanWinSxS) {
 }
 
 if ($InstallWinget) {
-    & (Join-Path $PSScriptRoot "Install-Winget.ps1")
+    & (Join-Path $PSScriptRoot "Install-Winget.ps1") -Silent:$Silent
     return
 }
 
@@ -827,6 +828,9 @@ if ($ForceOnlineWU -or $ForceWSUSWU) {
     }
     if ($WsusServer) {
         $updateParameters.WsusServer = $WsusServer
+    }
+    if ($Silent) {
+        $updateParameters.Silent = $true
     }
     # Written without strict mode, which is on here.
     Set-StrictMode -Off

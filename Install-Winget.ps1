@@ -16,12 +16,17 @@
 .PARAMETER Force
     Installs the latest version even when it is already here, e.g. to repair winget.
 
+.PARAMETER Silent
+    Changes nothing: this script asks nothing. Accepted like in the other tools.
+
 .NOTES
     Windows 10 1809 or Windows Server 2019 and later. Without administrator rights, for this Windows user only.
 #>
 [CmdletBinding()]
 param(
-    [switch]$Force
+    [switch]$Force,
+
+    [switch]$Silent
 )
 
 $wingetRepository = 'https://github.com/microsoft/winget-cli'

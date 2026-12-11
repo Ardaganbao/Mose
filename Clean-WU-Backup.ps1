@@ -13,6 +13,9 @@
 .PARAMETER Force
     Deletes them without asking.
 
+.PARAMETER Silent
+    Asks nothing, as -Force: the name the other tools use.
+
 .NOTES
     Run as Administrator. -WhatIf only lists them.
 #>
@@ -21,7 +24,9 @@ param(
     [ValidateRange(0, 3650)]
     [int]$OlderThanDays = 0,
 
-    [switch]$Force
+    [switch]$Force,
+
+    [switch]$Silent
 )
 
 $ErrorActionPreference = 'Stop'
@@ -72,7 +77,7 @@ foreach ($backup in ($backups | Sort-Object -Property Date)) {
     Write-Host ("  {0:dd/MM/yyyy HH:mm}  {1,9}  {2}" -f $backup.Date, (Format-Size $backup.Size), $backup.Path)
 }
 
-if (-not $Force -and -not $WhatIfPreference) {
+if (-not $Force -and -not $Silent -and -not $WhatIfPreference) {
     $answer = "$(Read-Host -Prompt "Delete $($backups.Count) backup folder(s), $(Format-Size $total)? This can't be undone [y/N]")".Trim()
     if ($answer -notmatch '^(y|yes|o|oui)$') {
         Write-Host "Nothing was deleted." -ForegroundColor Yellow

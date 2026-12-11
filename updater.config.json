@@ -63,10 +63,15 @@
     ],
     "Tools": [
         "Force-Online-WU.ps1",
+        "Force-Online-WU.ps1 -Silent",
         "Force-WSUS-Client.ps1",
+        "Force-WSUS-Client.ps1 -Silent",
         "Test-UpgradeReadiness.ps1",
+        "Test-UpgradeReadiness.ps1 -Silent",
         "Clean-WU-Backup.ps1",
+        "Clean-WU-Backup.ps1 -Silent",
         "Repair-Windows.ps1",
+        "Repair-Windows.ps1 -Silent",
         "Clean-WinSxS.ps1",
         "Clean-WinSxS.ps1 -Silent",
         "Install-Winget.ps1"

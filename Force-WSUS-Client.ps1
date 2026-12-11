@@ -3,7 +3,8 @@
     Aggressively rebind a Windows client to WSUS, reset WU components, force scan, download, install, and report to WSUS.
 
 .PARAMETER WsusServer
-    FQDN or URL host of the WSUS server (without scheme).
+    FQDN or URL host of the WSUS server (without scheme). Not given: asked, with the WSUS server this computer is
+    set to proposed (with -Silent, that one is taken, with its port and HTTPS).
 
 .PARAMETER Port
     Port for WSUS (default 8530 for HTTP, 8531 for HTTPS).
@@ -34,14 +35,18 @@
     It replaces the target version a GPO may set (e.g. 21H2), and upgrades the computer when it is older: from
     Windows Update itself, as WSUS only offers a new version of Windows that was approved on it.
 
+.PARAMETER Silent
+    Asks nothing: the WSUS server is the one this computer is set to (unless -WsusServer), the target version is the
+    one proposed (unless -TargetVersion), the fixes of Test-UpgradeReadiness.ps1 asked with [y/N] are made, and the
+    computer is not restarted (unless -ForceReboot).
+
 .NOTES
     Run as Administrator. Tested on Windows 10/11 and Server 2016+.
 #>
 
 [CmdletBinding(SupportsShouldProcess=$true)]
 param(
-    [Parameter(Mandatory=$true)]
-    [ValidateNotNullOrEmpty()]
+    # Not mandatory, so that -Silent can take the one this computer is set to: asked below when not given.
     [string]$WsusServer,
 
     [int]$Port,
@@ -57,7 +62,9 @@ param(
 
     [bool]$DeepReset = $true,
 
-    [string]$TargetVersion
+    [string]$TargetVersion,
+
+    [switch]$Silent
 )
 
 # region Helpers
@@ -85,9 +92,16 @@ function Start-UpdateTask($name) {
 
 # ----------------- Windows version -----------------
 # The target version of Windows, and why a version is not ready with its solution and fixes: Test-UpgradeReadiness.ps1,
-# next to this script (also a tool of its own).
+# next to this script (also a tool of its own). Its param block sets $Silent here: given on, so it stays this one's.
 $readinessScript = if ($PSScriptRoot) { Join-Path $PSScriptRoot 'Test-UpgradeReadiness.ps1' } else { '' }
-if ($readinessScript -and (Test-Path -LiteralPath $readinessScript)) { . $readinessScript }
+if ($readinessScript -and (Test-Path -LiteralPath $readinessScript)) { . $readinessScript -Silent:$Silent }
+
+# The WSUS server this computer is set to (http://wsus01:8530): its name, port and HTTPS, else $null.
+function Get-ConfiguredWsusServer {
+    $url = "$((Get-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' -Name WUServer -ErrorAction SilentlyContinue).WUServer)"
+    if ($url -notmatch '^\s*(?<scheme>https?)://(?<name>[^/:\s]+)(?::(?<port>\d+))?') { return $null }
+    [pscustomobject]@{ Url = $url.Trim(); Name = $Matches['name']; Port = $(if ($Matches['port']) { [int]$Matches['port'] } else { 0 }); Ssl = $Matches['scheme'] -eq 'https' }
+}
 
 # The update of a new version of Windows ("Windows 11, version 25H2", "Feature update to Windows 10, version 22H2"):
 # only the chosen target installs one.
@@ -106,6 +120,30 @@ Assert-Admin
 $ErrorActionPreference = 'Stop'
 if ($NoReboot -and $ForceReboot) { throw "-ForceReboot and -NoReboot don't go together." }
 
+# The WSUS server: -WsusServer, else the one this computer is set to, taken with -Silent and proposed otherwise.
+if (-not $WsusServer) {
+    $configured = Get-ConfiguredWsusServer
+    $answer = ''
+    if (-not $Silent) {
+        $answer = "$(Read-Host -Prompt "WSUS server, without http://$(if ($configured) { " (Enter: $($configured.Name), as now)" })")".Trim() -replace '^https?://', '' -replace '[/\s]+$', ''
+    }
+    if ($answer) {
+        $WsusServer = $answer
+    }
+    elseif ($configured) {
+        $WsusServer = $configured.Name
+        if (-not $Port -and $configured.Port) { $Port = $configured.Port }
+        if (-not $PSBoundParameters.ContainsKey('UseSsl')) { $UseSsl = $configured.Ssl }
+        Write-Info "WSUS server this computer is set to: $($configured.Url)$(if ($Silent) { ' (-Silent)' })"
+    }
+    elseif ($Silent) {
+        throw "This computer is set to no WSUS server: give it with -WsusServer."
+    }
+    else {
+        throw "No WSUS server given."
+    }
+}
+
 # Create a transcript/log
 $logRoot = Join-Path $env:ProgramData "WSUS-Force"
 if (-not (Test-Path $logRoot)) { New-Item -ItemType Directory -Path $logRoot | Out-Null }
@@ -120,7 +158,7 @@ try {
     if (Get-Command Read-WindowsTarget -ErrorAction SilentlyContinue) {
         $currentWindows = Get-WindowsVersionInfo
         Write-Info "This computer: $($currentWindows.Caption), version $($currentWindows.Version) (build $($currentWindows.Build))"
-        $windowsTarget = Read-WindowsTarget -Current $currentWindows -Given $TargetVersion
+        $windowsTarget = Read-WindowsTarget -Current $currentWindows -Given $TargetVersion -Silent:$Silent
         if ($windowsTarget) { Set-WindowsTarget $windowsTarget } else { Write-Info "Target version left as it is." }
     }
     else {
@@ -360,10 +398,11 @@ try {
     $firmwareFirst = $UpgradeState -and $UpgradeState.FirmwareChangeNeeded
     if ($firmwareFirst) { Write-Warn "Not restarted: switch the firmware to UEFI (and turn Secure Boot on) first, or Windows will not start." }
 
-    # -ForceReboot restarts, -NoReboot (or -ForceReboot $false) doesn't; without either, the question is asked.
+    # -ForceReboot restarts, -NoReboot (or -ForceReboot $false) doesn't; without either, the question is asked
+    # (with -Silent, not restarted).
     $restart = $false
     if ($rebootRequired -and -not $firmwareFirst -and -not $NoReboot -and -not ($PSBoundParameters.ContainsKey('ForceReboot') -and -not $ForceReboot)) {
-        $restart = $ForceReboot -or ("$(Read-Host -Prompt 'A restart is needed to finish. Restart in 60 seconds? [y/N]')".Trim() -match '^(y|yes|o|oui)$')
+        $restart = $ForceReboot -or (-not $Silent -and ("$(Read-Host -Prompt 'A restart is needed to finish. Restart in 60 seconds? [y/N]')".Trim() -match '^(y|yes|o|oui)$'))
     }
     if ($restart) {
         Write-Warn "Rebooting in 60 seconds to complete update installation..."

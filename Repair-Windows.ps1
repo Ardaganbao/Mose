@@ -18,6 +18,10 @@
 .PARAMETER ScanOnly
     Only checks (DISM ScanHealth, sfc /verifyonly): nothing is repaired.
 
+.PARAMETER Silent
+    Asks nothing: when Windows Update does not give the repair files and a Windows ISO is mounted, the store is
+    repaired from it without a question.
+
 .NOTES
     Run as Administrator.
 #>
@@ -25,7 +29,9 @@
 param(
     [string]$Source,
 
-    [switch]$ScanOnly
+    [switch]$ScanOnly,
+
+    [switch]$Silent
 )
 
 function Write-Stage($msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
@@ -183,8 +189,8 @@ function Invoke-DismCheck([string]$Mode, [string]$Duration) {
 }
 
 # DISM RestoreHealth: $true when the store is repaired. When Windows Update does not give the files and a Windows
-# ISO is mounted, offers to repair from it.
-function Invoke-StoreRepair([string]$SourcePath) {
+# ISO is mounted, offers to repair from it (-Silent: repairs from it).
+function Invoke-StoreRepair([string]$SourcePath, [switch]$Silent) {
     $parameters = @{ Online = $true; RestoreHealth = $true; NoRestart = $true }
     if ($SourcePath) {
         $parameters.Source = $SourcePath
@@ -209,6 +215,10 @@ function Invoke-StoreRepair([string]$SourcePath) {
             if (-not $mounted) {
                 Write-Info 'Mount an ISO of the same version of Windows (double-click it), then run: .\Repair-Windows.ps1 -Source D: (its drive).'
                 return $false
+            }
+            if ($Silent) {
+                Write-Info "A Windows ISO is mounted on $mounted`: repairing from it without a question (-Silent)."
+                return Invoke-StoreRepair -SourcePath (Resolve-RepairSource $mounted)
             }
             $answer = "$(Read-Host -Prompt "A Windows ISO is mounted on $mounted. Repair from it? [y/N]")".Trim()
             if ($answer -match '^(y|yes|o|oui)$') {
@@ -278,7 +288,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         Write-Warn 'DISM cannot repair this component store. Repair Windows with an in-place upgrade: run setup.exe from an ISO of the same version of Windows and keep the files and apps.'
         $problems += 'component store not repairable'
     }
-    elseif (Invoke-StoreRepair -SourcePath $sourcePath) {
+    elseif (Invoke-StoreRepair -SourcePath $sourcePath -Silent:$Silent) {
         Write-Ok 'The component store is repaired.'
     }
     else {

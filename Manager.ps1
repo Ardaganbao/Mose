@@ -190,7 +190,7 @@ exit `$code
 # Form
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "MOSE Script Manager"
-$form.Size = New-Object System.Drawing.Size(780, 540)
+$form.Size = New-Object System.Drawing.Size(780, 680)
 $form.StartPosition = "CenterScreen"
 $form.Font = New-Object System.Drawing.Font("Segoe UI", 9)
 
@@ -216,7 +216,7 @@ $list.CheckBoxes = $true
 $list.FullRowSelect = $true
 $list.HideSelection = $false
 $list.Dock = "Top"
-$list.Height = 200
+$list.Height = 340
 $list.Groups.Add("Scripts", "Reports: run with Start.ps1 when checked") | Out-Null
 $list.Groups.Add("Tools", "Tools: run only when started here") | Out-Null
 $list.Columns.Add("Script (checked = runs with Start.ps1)", 320) | Out-Null
