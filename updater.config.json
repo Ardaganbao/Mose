@@ -20,7 +20,9 @@
         "Clean-WU-Backup.ps1",
         "Repair-Windows.ps1",
         "Clean-WinSxS.ps1",
-        "Install-Winget.ps1"
+        "Install-Winget.ps1",
+        "VeeamReleases.ps1",
+        "Update-Veeam.ps1"
     ],
     "Modules": [
         "IDRAC.ps1",
@@ -74,6 +76,8 @@
         "Repair-Windows.ps1 -Silent",
         "Clean-WinSxS.ps1",
         "Clean-WinSxS.ps1 -Silent",
-        "Install-Winget.ps1"
+        "Install-Winget.ps1",
+        "Update-Veeam.ps1",
+        "Update-Veeam.ps1 -Silent"
     ]
 }

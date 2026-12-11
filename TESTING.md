@@ -15,8 +15,8 @@ Write no client name, server name or address here: the repository holds no clien
 | StorMagic SvSAN | `stormagicHealth.ps1` | ⬜ | | VSA and witness state; the VSAs and the witness in Physical System. |
 | VMware vCenter / ESXi | `vmwarereport.ps1` | ⬜ | | Hosts and VMs; the hosts in Physical System, the VMs in Virtual System. Both a vCenter and a standalone ESXi host (no vCenter): the host's self-signed certificate is accepted, VMs are listed under the host, and the memory figures fill in or stay 0 without failing. |
 | Microsoft Hyper-V | `hypervreport.ps1` | ✅ | 2026-11-04 | Hosts or cluster nodes and VMs; the hosts in Physical System, the VMs in Virtual System. |
-| Veeam (PowerShell module) | `VeeamReport.ps1` | ⬜ | | Jobs, Backup Copy, SureBackup and licence; Veeam in Software. |
-| Veeam (REST API) | `VeeamRestReport.ps1` | 🔁 | 2026-11-04 | Passed: licence, backup jobs, Backup Copy with the restore points counted, repositories; Veeam in Software. To fix: a failover cluster agent job, refused by the API, is not shown ("no session of it was found"); an Azure Blob repository shows -1,024.00 MB for its capacity and free space instead of n/a. |
+| Veeam (PowerShell module) | `VeeamReport.ps1` | ⬜ | | Jobs, Backup Copy, SureBackup and licence; Veeam in Software. The full build under Veeam version (not the module's 1.0), the latest-version line, and on 13.1 or later the Veeam Updater line: run on the server, over remoting, and through the console of another computer. |
+| Veeam (REST API) | `VeeamRestReport.ps1` | 🔁 | 2026-11-04 | Passed: licence, backup jobs, Backup Copy with the restore points counted, repositories; Veeam in Software. To fix: a failover cluster agent job, refused by the API, is not shown ("no session of it was found"); an Azure Blob repository shows -1,024.00 MB for its capacity and free space instead of n/a. To check (added 2026-12-11): the latest-version line and the Veeam Software mark; on 13.1 or later the Veeam Updater line read over remoting, its service, its last activity, and whether its settings file gives the automatic installation switch. |
 | Commvault Cloud | `CommvaultCloud report.ps1` | ✅ | 2026-11-04 | The licenses from the Subscriptions CSV (asked once, then reused), SLA and job history; its lines and `Commvault API time:` on screen and in the debug log. |
 | Commvault on-premises | `CommvaultCloud report.ps1` | ⬜ | | The same report with a Command Center access token. |
 | SQL Server maintenance plans | `sqlmaintenance.ps1` | ⬜ | | Configuring it lists the server's maintenance plans; ticking some (and a number of days) saves the choice in the vault; the report shows only those plans over those days; re-adding the server in `.\Start.ps1 -Configure` re-checks the plans; a server with no plan, and one unreachable (kept with "all plans"). SQL Server in Software. |
@@ -56,6 +56,16 @@ What no test on one computer can show. Tick each item, note what went wrong in t
 - [ ] The audit window (`.\Start.ps1 -Audit`, the default now, or the Script Manager's **IT audit** button; `-Console` for the terminal): readable on this screen and its scaling, the whole audit run from it, the Devices tab's logins used, Microsoft 365's sign-in window opening from it, and its on-site checklist completed on site (the ticks, skips and notes in the audit handed over).
 - [ ] The audit read by a technician: each finding true, its severity fair, nothing important missing.
 - [ ] Once on a French or Dutch Windows: the Wi-Fi labels read, and a refused computer says "access denied".
+
+## Update Veeam
+
+`Update-Veeam.ps1` was tested on 2026-12-11 with Veeam's real KB pages (KB2680, KB4696, KB4738) and with Veeam, the download and the installer stood in: the file chosen, the checks, the answer file, the order of the steps and the exit codes (60 checks), and a download interrupted then resumed from a local web server. What only a real Veeam server can show:
+
+- [ ] `-AnalyzeOnly` on a 12.3.2 server and on a 13.x server: the build read, the target and the file named are right.
+- [ ] A 12.3.2 patch (.exe) installed with `-Silent`: the configuration backup ran first (its result read), the build after it is the new one, the components upgraded.
+- [ ] A 13.x ISO upgrade: the ISO mounted, the answer file accepted (no error 102 or 105), the setup's result file read, the ISO dismounted.
+- [ ] Veeam jobs running and a pending restart stop a `-Silent` run; a failed configuration backup too.
+- [ ] A server without Internet: the file given with `-IsoPath`.
 
 ## To do
 

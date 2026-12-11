@@ -28,6 +28,49 @@ param (
 
 $ErrorActionPreference = 'Stop'
 $veeamModuleName = 'Veeam.Backup.PowerShell'
+# Veeam Updater's state (Get-VeeamUpdaterLine). Not next to the copy of this script that runs on the Veeam server
+# over PowerShell remoting: that one's caller reads it.
+$veeamReleases = if ($PSScriptRoot) { Join-Path $PSScriptRoot 'VeeamReleases.ps1' } else { '' }
+if ($veeamReleases -and (Test-Path -LiteralPath $veeamReleases -PathType Leaf)) {
+    . $veeamReleases
+}
+
+# The build of Veeam Backup & Replication installed on this computer (13.2.0.193): of the server, else of the
+# console, which has the version of the server it connects to; $null when neither is. The version of its
+# programs, which every patch updates, or else of its entry in Programs and Features. A copy of the one in
+# VeeamReleases.ps1, for the copy of this script that runs alone on the Veeam server.
+function Get-VeeamInstalledBuild {
+    $parse = {
+        param([string]$Text)
+        $match = [regex]::Match("$Text", '^\s*(\d+\.\d+\.\d+\.\d+)')
+        if ($match.Success) { [version]$match.Groups[1].Value }
+    }
+    $core = "$((Get-ItemProperty -Path 'HKLM:\SOFTWARE\Veeam\Veeam Backup and Replication' -Name 'CorePath' -ErrorAction SilentlyContinue).CorePath)"
+    $folder = Join-Path $env:ProgramFiles 'Veeam\Backup and Replication'
+    $entries = @(Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+        Where-Object { "$($_.DisplayName)" -match '^Veeam Backup (&|and) Replication (Server|Console)\b' })
+    $roles = [ordered]@{
+        Server  = @($(if ($core) { Join-Path $core 'Veeam.Backup.Service.exe' }), (Join-Path $folder 'Backup\Veeam.Backup.Service.exe'))
+        Console = @((Join-Path $folder 'Console\Veeam.Backup.Shell.exe'))
+    }
+    foreach ($role in $roles.Keys) {
+        $found = @()
+        foreach ($path in @($roles[$role] | Where-Object { $_ })) {
+            if (Test-Path -LiteralPath $path -PathType Leaf) {
+                $found += & $parse (Get-Item -LiteralPath $path).VersionInfo.ProductVersion
+                $found += & $parse (Get-Item -LiteralPath $path).VersionInfo.FileVersion
+            }
+        }
+        foreach ($entry in @($entries | Where-Object { "$($_.DisplayName)" -match $role })) {
+            $found += & $parse $entry.DisplayVersion
+        }
+        $newest = @($found | Where-Object { $_ } | Sort-Object -Descending | Select-Object -First 1)
+        if ($newest) {
+            return "$($newest[0])"
+        }
+    }
+    return $null
+}
 
 # The Veeam PowerShell module on this computer: loaded, findable, or where the Veeam console installs it.
 function Test-VeeamModuleHere {
@@ -95,7 +138,7 @@ function Write-VeeamReportProgress {
 # writes the version itself.
 function Write-VeeamInventory {
     if (-not $SureBackupOnly -and -not $NoInventory) {
-        [pscustomobject]@{ MoseInventory = 'Software'; Name = 'Veeam'; Version = "$veeamVersion"; Purpose = 'Backup and restore'; Server = $progressServer }
+        [pscustomobject]@{ MoseInventory = 'Software'; Name = 'Veeam'; Version = "$veeamVersion"; Product = 'Veeam'; Purpose = 'Backup and restore'; Server = $progressServer }
     }
 }
 
@@ -161,6 +204,12 @@ if (-not $serverIsThisComputer -and ($RunOnVbrServer -or -not (Test-VeeamModuleH
         }
         Write-VeeamReportProgress -Status "Running the report on '$Server'" -PercentComplete 5
         $remoteOutput = Invoke-Command -Session $session -ScriptBlock $remoteCommand -ArgumentList $scriptContent, ([bool]$SureBackupOnly) -ErrorAction Stop
+        # Veeam Updater, read through the same session: the copy that ran there had no VeeamReleases.ps1.
+        $updaterLine = ''
+        $remoteVersion = "$(@($remoteOutput | Where-Object { $_ -isnot [string] -and $_.PSObject.Properties['MoseInventory'] } | Select-Object -First 1).Version)"
+        if (-not $SureBackupOnly -and (Get-Command Get-VeeamUpdaterLine -ErrorAction SilentlyContinue)) {
+            $updaterLine = Get-VeeamUpdaterLine -Version $remoteVersion -Session $session
+        }
     }
     finally {
         if ($session) {
@@ -172,6 +221,9 @@ if (-not $serverIsThisComputer -and ($RunOnVbrServer -or -not (Test-VeeamModuleH
     $Body = ($remoteOutput | Where-Object { $_ -is [string] } | Select-Object -Last 1)
     if ([string]::IsNullOrWhiteSpace([string]$Body)) {
         throw "Remote execution on '$Server' did not return a report."
+    }
+    if ($updaterLine) {
+        $Body = Add-VeeamVersionNote -Body $Body -Line $updaterLine
     }
     # The Veeam version, as the Veeam server wrote it.
     $remoteOutput | Where-Object { $_ -isnot [string] -and $_.PSObject.Properties['MoseInventory'] }
@@ -232,6 +284,11 @@ if ($null -eq $availableModule -and $veeamModulePath) {
 }
 if ($null -ne $availableModule -and $availableModule.Version) {
     $veeamVersion = [string]$availableModule.Version
+}
+# The module's version is not always the product's: the build installed, which Report.ps1 compares with the latest.
+$installedBuild = Get-VeeamInstalledBuild
+if ($installedBuild) {
+    $veeamVersion = $installedBuild
 }
 if ($null -ne $requiredPowerShellVersion -and
     $PSVersionTable.PSVersion -lt $requiredPowerShellVersion) {
@@ -457,6 +514,10 @@ function Convert-Bytes {
 Write-VeeamInventory
 $Body = "## Check Backup Veeam VM's:`n"
 $Body += "- Veeam version: $(if ($veeamVersion) { $veeamVersion } else { 'Unknown' })`n"
+# Veeam Updater (Veeam 13.1 and later), on the Veeam server: here, or over PowerShell remoting.
+if (-not $SureBackupOnly -and (Get-Command Get-VeeamUpdaterLine -ErrorAction SilentlyContinue)) {
+    $Body += Get-VeeamUpdaterLine -Version "$veeamVersion" -Server $Server -Credential $RemotingCredential -ThisComputer:$serverIsThisComputer
+}
 $Bodycopy = ""
 $warn = 45
 $crit = 15

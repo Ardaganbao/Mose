@@ -29,6 +29,11 @@ param (
 
 $ErrorActionPreference = 'Stop'
 $progressActivity = "Veeam report: $Server"
+# Veeam Updater's state, which the REST API does not give (Get-VeeamUpdaterLine).
+$veeamReleases = Join-Path $PSScriptRoot 'VeeamReleases.ps1'
+if (Test-Path -LiteralPath $veeamReleases -PathType Leaf) {
+    . $veeamReleases
+}
 # The newest first: each Veeam version accepts its own and older ones.
 $apiVersions = @('1.3-rev1', '1.3-rev0', '1.2-rev1', '1.2-rev0', '1.1-rev2', '1.1-rev1', '1.1-rev0', '1.0-rev2', '1.0-rev1')
 $apiBase = "https://$($Server):$Port"
@@ -1327,10 +1332,17 @@ try {
 
     $serverInfo = Invoke-VeeamApi -Path '/api/v1/serverInfo'
     $version = Get-VeeamValue $serverInfo 'buildVersion', 'version'
-    # For the report's Software table (Report.ps1).
-    [pscustomobject]@{ MoseInventory = 'Software'; Name = 'Veeam'; Version = "$version"; Purpose = 'Backup and restore'; Server = $Server }
+    # For the report's Software table (Report.ps1), which checks it is the latest (Product).
+    [pscustomobject]@{ MoseInventory = 'Software'; Name = 'Veeam'; Version = "$version"; Product = 'Veeam'; Purpose = 'Backup and restore'; Server = $Server }
     $Body = "## Check Backup Veeam VM's:`n"
     $Body += "- Veeam version: $(if ($version) { $version } else { 'Unknown' }) (REST API $script:ApiVersion)`n"
+    # Veeam Updater (Veeam 13.1 and later), on the Veeam server: here, or over PowerShell remoting with the same
+    # login, which must then be an administrator of the server.
+    if ((Get-Command Get-VeeamUpdaterLine -ErrorAction SilentlyContinue) -and (Test-VeeamUpdaterVersion "$version")) {
+        Write-VeeamReportProgress -Status 'Reading Veeam Updater' -PercentComplete 2
+        $here = $Server -in @('localhost', '.', '127.0.0.1', '::1', $env:COMPUTERNAME) -or $Server -like "$env:COMPUTERNAME.*"
+        $Body += Get-VeeamUpdaterLine -Version "$version" -Server $Server -Credential $Credential -ThisComputer:$here
+    }
 
     # The license as VeeamReport.ps1 shows it: when it, or its support, expires.
     try {

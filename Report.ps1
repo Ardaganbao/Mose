@@ -61,6 +61,11 @@ $ErrorActionPreference = 'Stop'
 # Start.ps1 hides progress bars to download faster; the modules show theirs.
 $ProgressPreference = 'Continue'
 . (Join-Path $PSScriptRoot 'helper.ps1')
+# Veeam's release pages, for the latest Veeam builds (Get-LatestVersions).
+$veeamReleases = Join-Path $PSScriptRoot 'VeeamReleases.ps1'
+if (Test-Path -LiteralPath $veeamReleases -PathType Leaf) {
+    . $veeamReleases
+}
 
 # Servers of a dry run on a computer with no client yet: one per module, at documentation addresses.
 function Get-SampleConfig {
@@ -734,7 +739,8 @@ function Get-SampleMarkdown {
         { $_ -in 'Veeam', 'VeeamApi' } {
             @"
 ## Check Backup Veeam VM's:
-- Veeam version: 12.3
+- Veeam version: 13.1.2.57
+- :white_check_mark: Veeam Updater: service running, last activity $((Get-Date).AddHours(-3).ToString('yyyy-MM-dd HH:mm'))
 - :white_check_mark: Veeam license expires in 200 days (2027-05-20)
 
 ### Backup jobs
@@ -1038,7 +1044,7 @@ function Get-SampleInventory {
             }
         }
         { $_ -in 'Veeam', 'VeeamApi' } {
-            [pscustomobject]@{ MoseInventory = 'Software'; Name = 'Veeam'; Version = '12.3'; Purpose = 'Backup and restore'; Server = $server }
+            [pscustomobject]@{ MoseInventory = 'Software'; Name = 'Veeam'; Version = '13.1.2.57'; Product = 'Veeam'; Purpose = 'Backup and restore'; Server = $server }
         }
         'SqlMaint' {
             [pscustomobject]@{ MoseInventory = 'Software'; Name = 'msSQL'; Version = '2019 CU20 (15.0.4298.1)'; Purpose = 'SQL database (with Always On)'; Server = $server }
@@ -1556,20 +1562,22 @@ function Format-InventoryCell {
 # The latest version of each product the Physical System table checks: latest-versions.json,
 # shipped with MOSE (Updated says when it was written), and with -Online, for the products of the
 # report ($Inventory), the ESXi builds virten.net publishes and the Windows builds of Microsoft's
-# release information, when this computer can reach them. StorMagic publishes no list of its
-# versions, so a newer one read on a server of the report is the latest known.
+# release information, and the Veeam builds of Veeam's KB2680, when this computer can reach them.
+# StorMagic publishes no list of its versions, so a newer one read on a server of the report is the
+# latest known. Veeam: the newest build of each major version (12, 13), as Version ([version]), Date
+# and Kb (kb4738), these two empty from latest-versions.json.
 function Get-LatestVersions {
     param(
         [switch]$Online,
         [object[]]$Inventory
     )
 
-    $latest = [pscustomobject]@{ Updated = ''; ESXi = @{}; StorMagic = ''; DSM = @{}; Windows = @{} }
+    $latest = [pscustomobject]@{ Updated = ''; ESXi = @{}; StorMagic = ''; DSM = @{}; Windows = @{}; Veeam = @{} }
     try {
         $file = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'latest-versions.json') -Raw -ErrorAction Stop | ConvertFrom-Json
         $latest.Updated = "$(Get-MoseProperty $file 'Updated')"
         $latest.StorMagic = "$(Get-MoseProperty $file 'StorMagic')"
-        foreach ($product in 'ESXi', 'DSM', 'Windows') {
+        foreach ($product in 'ESXi', 'DSM', 'Windows', 'Veeam') {
             $releases = Get-MoseProperty $file $product
             $table = $latest.$product
             if ($releases) {
@@ -1578,11 +1586,34 @@ function Get-LatestVersions {
                 }
             }
         }
+        foreach ($major in @($latest.Veeam.Keys)) {
+            $version = $null
+            if ([version]::TryParse("$($latest.Veeam[$major])", [ref]$version)) {
+                $latest.Veeam[$major] = [pscustomobject]@{ Version = $version; Date = $null; Kb = '' }
+            }
+            else {
+                $latest.Veeam.Remove($major)
+            }
+        }
     }
     catch {
         Write-Warning "latest-versions.json could not be read, so the versions are not checked: $($_.Exception.Message)"
     }
     $products = @($Inventory | ForEach-Object { Get-MoseProperty $_ 'Product' })
+    if ($Online -and 'Veeam' -in $products) {
+        try {
+            if (-not (Get-Command Get-VeeamBuildList -ErrorAction SilentlyContinue)) {
+                throw 'VeeamReleases.ps1 is missing: run .\Start.ps1 -UpdateOnly.'
+            }
+            $builds = Get-VeeamLatestBuilds -Builds @(Get-VeeamBuildList -TimeoutSec 15)
+            foreach ($major in $builds.Keys) {
+                $latest.Veeam[$major] = [pscustomobject]@{ Version = $builds[$major].Version; Date = $builds[$major].Date; Kb = $builds[$major].Kb }
+            }
+        }
+        catch {
+            Write-Host "Veeam's build list (KB2680) could not be read, so the latest Veeam builds are those of latest-versions.json ($($latest.Updated)): $($_.Exception.Message)" -ForegroundColor DarkGray
+        }
+    }
     if ($Online -and 'ESXi' -in $products) {
         try {
             $answer = Invoke-RestMethod -Uri 'https://www.virten.net/repo/esxiReleases.json' -UseBasicParsing -TimeoutSec 15 -ErrorAction Stop
@@ -1770,6 +1801,17 @@ function Get-VersionMark {
                 }
             }
         }
+        'Veeam' {
+            # 13.1.2.57: the latest of Veeam 13, and a note when a newer major version is out.
+            $check = Get-VeeamLatestCheck -Version $version -Latest $Latest
+            if ($check) {
+                $upToDate = $check.UpToDate
+                $newer = "$($check.Latest.Version)"
+                if ($check.UpToDate -and $check.Newest) {
+                    $note = "Veeam $($check.Newest.Version) is out"
+                }
+            }
+        }
         'DSM' {
             if ($upToDate -isnot [bool]) {
                 $installed = ConvertTo-DsmVersion $version
@@ -1799,6 +1841,87 @@ function Get-VersionMark {
         return ":warning: (latest $newer)"
     }
     return ':warning: (an update is available)'
+}
+
+# A Veeam version (13.1.2.57) against the latest builds (Get-LatestVersions): Latest, the newest build
+# of its major version; UpToDate; Newest, the newest build of a newer major version when there is one.
+# $null when the version is not a full build or its major version is not known.
+function Get-VeeamLatestCheck {
+    param(
+        [string]$Version,
+        [object]$Latest
+    )
+
+    $installed = $null
+    if (-not [version]::TryParse("$Version".Trim(), [ref]$installed) -or $installed.Revision -lt 0) {
+        return $null
+    }
+    $sameMajor = $Latest.Veeam["$($installed.Major)"]
+    if (-not $sameMajor) {
+        return $null
+    }
+    $newest = @($Latest.Veeam.Values | Where-Object { $_.Version.Major -gt $installed.Major } | Sort-Object -Property Version -Descending | Select-Object -First 1)
+    return [pscustomobject]@{
+        Latest   = $sameMajor
+        UpToDate = $installed -ge $sameMajor.Version
+        Newest   = if ($newest) { $newest[0] } else { $null }
+    }
+}
+
+# The line that follows a Veeam section's "- Veeam version: ..." line: whether that is the latest build
+# of its major version, as Veeam's KB2680 lists them, and the newest release of a newer one. A major
+# version is an upgrade to plan, so being on the latest build of 12 is up to date.
+function Format-VeeamLatestLine {
+    param(
+        [string]$Version,
+        [object]$Latest
+    )
+
+    $check = Get-VeeamLatestCheck -Version $Version -Latest $Latest
+    if (-not $check) {
+        return ''
+    }
+    $describe = {
+        param($Build)
+        $details = @()
+        if ($Build.Date) {
+            $details += ([datetime]$Build.Date).ToString('yyyy-MM-dd')
+        }
+        if ($Build.Kb) {
+            $details += "[$($Build.Kb.ToUpperInvariant())](https://www.veeam.com/$($Build.Kb))"
+        }
+        if ($details) { "$($Build.Version) ($($details -join ', '))" } else { "$($Build.Version)" }
+    }
+    $line = if ($check.UpToDate) {
+        "- :white_check_mark: Veeam is up to date: $Version is the latest build of Veeam $($check.Latest.Version.Major)"
+    }
+    else {
+        "- :warning: Veeam update available: $(& $describe $check.Latest)"
+    }
+    if ($check.Newest) {
+        $line += "; newest release: Veeam $(& $describe $check.Newest)"
+    }
+    return $line
+}
+
+# A Veeam section's lines with the latest-version line (Format-VeeamLatestLine) after its version line.
+function Add-VeeamLatestLine {
+    param(
+        [object[]]$Lines,
+        [object]$Latest
+    )
+
+    foreach ($text in $Lines) {
+        if ($text -isnot [string]) {
+            $text
+            continue
+        }
+        [regex]::Replace($text, '(?m)^- Veeam version: (\d+\.\d+\.\d+\.\d+)\b[^\r\n]*', {
+                param($match)
+                $added = Format-VeeamLatestLine -Version $match.Groups[1].Value -Latest $Latest
+                if ($added) { "$($match.Value)`n$added" } else { $match.Value }
+            }, 'None', [timespan]::FromSeconds(5))
+    }
 }
 
 # An end date of the warranty or support column, dd/MM/yyyy as in the rest of the report, with
@@ -2119,6 +2242,10 @@ function Get-InventoryTables {
         $line = $lines | Where-Object { $_.Name -eq "$($item.Name)" } | Select-Object -First 1
         $version = if ($line -and $line.Version) { $line.Version } else { "$($item.Version)" }
         $purpose = if ($line -and $line.Purpose) { $line.Purpose } else { "$($item.Purpose)" }
+        # Veeam: the mark of the version read, unless the configuration gives another one.
+        if ((Get-MoseProperty $item 'Product') -and $version -eq "$($item.Version)") {
+            $version = ("$version " + (Get-VersionMark $item $Latest)).Trim()
+        }
         $rows.Add([pscustomobject]@{ Name = "$($item.Name)"; Version = $version; Purpose = $purpose })
     }
     if (-not $Partial) {
@@ -2180,6 +2307,9 @@ function Add-ReportSection {
         }
         else {
             $output = $Section.Run.Lines
+        }
+        if ($Section.Target.Module -in 'Veeam', 'VeeamApi') {
+            $output = @(Add-VeeamLatestLine -Lines @($output) -Latest $latest)
         }
         $content = Set-MarkdownHeadingLevel -Markdown ($output -join [Environment]::NewLine) -TopLevel ($Level + 1) `
             -DropTitle:([bool]$MoseModules[$Section.Target.Module]['DropTitle'])

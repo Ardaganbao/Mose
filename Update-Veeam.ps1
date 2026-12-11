@@ -1,0 +1,744 @@
+<#
+.SYNOPSIS
+    Updates Veeam Backup & Replication on this server: the newest patch or release, downloaded from Veeam, checked
+    against the hash Veeam publishes, then installed without a question from the setup.
+
+.DESCRIPTION
+    Run it on the Veeam backup server, as an administrator.
+    1. The build installed here, and the newest one in Veeam's list of builds (KB2680): of the same major version by
+       default (12.3.2.4854 -> 12.3.2.4934). A new major version (12 -> 13) is an upgrade: only with -TargetVersion.
+    2. The file, from the release's KB (KB4696, KB4738...): the patch (.exe) when this server is on the same line
+       (12.3.2.x), else the full ISO (about 20 GB for Veeam 13).
+    3. Checks: free space, Veeam jobs running, a restart Windows waits for, Enterprise Manager on this server.
+    4. A configuration backup (the Configuration Backup job of Veeam), to restore the server's configuration if needed.
+    5. The download from download2.veeam.com, which resumes where it stopped, and its hash (SHA-256).
+    6. The installation, silent: the patch with /silent /noreboot, the ISO with Veeam.Silent.Install.exe and an
+       upgrade answer file. Both accept Veeam's license agreements, as the setup wizard asks, and upgrade the
+       components of the backup infrastructure (VBR_AUTO_UPGRADE=1).
+    7. The build installed after it. The server is never restarted: the script says when it must be.
+    Without internet on the server: the script names the file to download; give it with -IsoPath.
+    Logs: C:\ProgramData\MOSE\Update-Veeam.
+
+.PARAMETER TargetVersion
+    latest (default): the newest build of the major version installed. newest: the newest release, a new major
+    version included (an upgrade: read its release notes first). Or a build, e.g. 13.2.0.193.
+
+.PARAMETER IsoPath
+    A Veeam ISO or patch .exe already downloaded, installed instead of downloading one. Its hash is checked when
+    Veeam's KB lists it.
+
+.PARAMETER DownloadFolder
+    Where the file is downloaded (default C:\ProgramData\MOSE\Update-Veeam).
+
+.PARAMETER LicenseFile
+    A Veeam license file to install with an ISO upgrade, when the new version needs a new license.
+
+.PARAMETER AnalyzeOnly
+    Only what would be installed and the checks: nothing is downloaded or installed.
+
+.PARAMETER SkipConfigurationBackup
+    No configuration backup before the installation.
+
+.PARAMETER KeepDownload
+    Keeps the downloaded file after a successful installation (it is deleted by default).
+
+.PARAMETER Force
+    Goes on when Veeam jobs are running (the installation stops them), when Windows waits for a restart, or when
+    Enterprise Manager is on this server.
+
+.PARAMETER Silent
+    Asks nothing: installs the newest build of the major version installed (or -TargetVersion) when every check
+    passes and the configuration backup succeeded (unless -SkipConfigurationBackup). It stops instead when Veeam jobs
+    are running, Windows waits for a restart, or Enterprise Manager is on this server, unless -Force. For the Script
+    Manager's "Update-Veeam.ps1 -Silent", a remote session or a scheduled task under an administrator's account.
+
+.NOTES
+    Run as Administrator on the Veeam backup server.
+#>
+[CmdletBinding()]
+param(
+    [string]$TargetVersion = 'latest',
+
+    [string]$IsoPath,
+
+    [string]$DownloadFolder = (Join-Path $env:ProgramData 'MOSE\Update-Veeam'),
+
+    [string]$LicenseFile,
+
+    [switch]$AnalyzeOnly,
+
+    [switch]$SkipConfigurationBackup,
+
+    [switch]$KeepDownload,
+
+    [switch]$Force,
+
+    [switch]$Silent
+)
+
+function Write-Stage($msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
+function Write-Info($msg) { Write-Host "[*] $msg" -ForegroundColor Gray }
+function Write-Warn($msg) { Write-Host "[!] $msg" -ForegroundColor Yellow }
+function Write-Ok($msg) { Write-Host "[ok] $msg" -ForegroundColor Green }
+
+function Format-Elapsed([datetime]$Start) { return '{0:hh\:mm\:ss}' -f ((Get-Date) - $Start) }
+
+function Format-Size([double]$Bytes) {
+    if ([math]::Abs($Bytes) -ge 1GB) { return '{0:N1} GB' -f ($Bytes / 1GB) }
+    return '{0:N0} MB' -f ($Bytes / 1MB)
+}
+
+function Read-YesNo([string]$Prompt) {
+    return "$(Read-Host -Prompt "$Prompt [y/N]")".Trim() -match '^(y|yes|o|oui)$'
+}
+
+# A question, or with -Silent the answer no unless -Force: returns whether to go on.
+function Confirm-GoOn([string]$Prompt) {
+    if ($Force) { Write-Info 'Going on (-Force).'; return $true }
+    if ($Silent) { return $false }
+    return Read-YesNo $Prompt
+}
+
+# The free space of the drive of a folder.
+function Get-FreeSpace([string]$Folder) {
+    $root = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($Folder))
+    return [double](New-Object IO.DriveInfo($root)).AvailableFreeSpace
+}
+
+# Why Windows waits for a restart: Veeam's setup does not start then (its error 11).
+function Get-PendingRestart {
+    $reasons = @()
+    if (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') { $reasons += 'Windows updates (Component Based Servicing)' }
+    if (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') { $reasons += 'Windows Update' }
+    return $reasons
+}
+
+# The Veeam products in Programs and Features.
+function Get-VeeamProducts {
+    return @(Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+        Where-Object { "$($_.DisplayName)" -match '^Veeam' } | ForEach-Object { [pscustomobject]@{ Name = "$($_.DisplayName)"; Version = "$($_.DisplayVersion)" } })
+}
+
+# The Veeam PowerShell module's manifest, and the PowerShell it needs: PowerShell 7 for Veeam 13.
+function Get-VeeamModuleHost {
+    $candidates = @(Get-Module -ListAvailable -Name 'Veeam.Backup.PowerShell' -ErrorAction SilentlyContinue | ForEach-Object { $_.Path })
+    $candidates += Join-Path $env:ProgramFiles 'Veeam\Backup and Replication\Console\Veeam.Backup.PowerShell\Veeam.Backup.PowerShell.psd1'
+    foreach ($manifest in @($candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -Unique)) {
+        $required = $null
+        try { $required = [version](Import-PowerShellDataFile -LiteralPath $manifest).PowerShellVersion } catch { }
+        $exe = Join-Path $PSHOME 'powershell.exe'
+        if ($required -and $required.Major -ge 6) {
+            $exe = @(@(Get-Command -Name 'pwsh.exe' -All -ErrorAction SilentlyContinue | ForEach-Object { $_.Source }) + (Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe') |
+                Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1)
+            if (-not $exe) { throw "The Veeam PowerShell module needs PowerShell $required, which is not installed here." }
+            $exe = $exe[0]
+        }
+        return [pscustomobject]@{ Manifest = $manifest; Exe = $exe }
+    }
+    return $null
+}
+
+# Runs the Configuration Backup job of Veeam and waits for it, through the Veeam PowerShell module in its own
+# process (PowerShell 7 for Veeam 13). Returns Result (Success, Warning, Failed...) and Lines.
+function Invoke-ConfigurationBackup([string]$LogFolder) {
+    $module = Get-VeeamModuleHost
+    if (-not $module) { throw 'The Veeam PowerShell module is not on this server.' }
+    $script = @'
+param([string]$Manifest)
+$ErrorActionPreference = 'Stop'
+Import-Module $Manifest -WarningAction SilentlyContinue
+$connect = @{ Server = 'localhost' }
+if ((Get-Command Connect-VBRServer).Parameters.ContainsKey('ForceAcceptTlsCertificate')) { $connect.ForceAcceptTlsCertificate = $true }
+Connect-VBRServer @connect
+try {
+    $job = Get-VBRConfigurationBackupJob
+    if (-not $job) { throw 'This server has no Configuration Backup job.' }
+    $session = Start-VBRConfigurationBackupJob
+    $result = "$($session.Result)"
+    if (-not $result) { $result = "$((Get-VBRConfigurationBackupJob).LastResult)" }
+    "MOSE-RESULT:$result"
+}
+finally {
+    Disconnect-VBRServer -ErrorAction SilentlyContinue
+}
+'@
+    $file = Join-Path $LogFolder "ConfigurationBackup_$(Get-Date -Format 'yyyyMMdd_HHmmss').ps1"
+    Set-Content -LiteralPath $file -Value $script -Encoding UTF8
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $lines = @(& $module.Exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $file -Manifest $module.Manifest 2>&1 | ForEach-Object { "$_" })
+    }
+    finally {
+        $ErrorActionPreference = $previous
+        Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+    }
+    $result = @($lines | Where-Object { $_ -match '^MOSE-RESULT:' } | ForEach-Object { $_ -replace '^MOSE-RESULT:', '' }) | Select-Object -Last 1
+    return [pscustomobject]@{ Result = "$result"; Lines = @($lines | Where-Object { $_ -notmatch '^MOSE-RESULT:' -and $_.Trim() }) }
+}
+
+# The size of a file on a web server.
+function Get-RemoteSize([string]$Url) {
+    $request = [Net.HttpWebRequest]::Create($Url)
+    $request.Method = 'HEAD'
+    $request.UserAgent = 'MOSE'
+    $request.Timeout = 30000
+    $response = $request.GetResponse()
+    try { return [long]$response.ContentLength } finally { $response.Close() }
+}
+
+# Downloads a file into $Path.part, then renames it: an interrupted download resumes where it stopped, in this run
+# (5 attempts) or the next. A bar, and a line at each 10% for the Script Manager and the logs.
+function Save-VeeamDownload([string]$Url, [string]$Path, [long]$Size) {
+    # Start.ps1 hides the progress bars for its own downloads; this one shows its own.
+    $ProgressPreference = 'Continue'
+    $name = Split-Path -Leaf $Path
+    $part = "$Path.part"
+    $activity = "Downloading $name"
+    $start = Get-Date
+    for ($attempt = 1; ; $attempt++) {
+        $done = if (Test-Path -LiteralPath $part) { [long](Get-Item -LiteralPath $part).Length } else { [long]0 }
+        if ($Size -gt 0 -and $done -gt $Size) {
+            Remove-Item -LiteralPath $part -Force
+            $done = 0
+        }
+        if ($Size -gt 0 -and $done -eq $Size) {
+            break
+        }
+        $response = $null
+        $stream = $null
+        $file = $null
+        try {
+            $request = [Net.HttpWebRequest]::Create($Url)
+            $request.UserAgent = 'MOSE'
+            $request.Timeout = 60000
+            $request.ReadWriteTimeout = 300000
+            if ($done -gt 0) {
+                $request.AddRange([long]$done)
+                Write-Info "Resuming $name at $(Format-Size $done)."
+            }
+            $response = $request.GetResponse()
+            # A server that ignores the range sends the whole file: started again.
+            if ($done -gt 0 -and [int]$response.StatusCode -ne 206) {
+                $done = 0
+            }
+            $total = if ($Size -gt 0) { $Size } else { $done + [long]$response.ContentLength }
+            $stream = $response.GetResponseStream()
+            $file = New-Object IO.FileStream($part, $(if ($done -gt 0) { [IO.FileMode]::Append } else { [IO.FileMode]::Create }), [IO.FileAccess]::Write)
+            $buffer = New-Object byte[] 1048576
+            $shown = [datetime]::MinValue
+            $nextLine = [math]::Floor(100 * $done / [math]::Max($total, 1) / 10) * 10 + 10
+            $sessionStart = Get-Date
+            $sessionDone = [long]0
+            while (($read = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                $file.Write($buffer, 0, $read)
+                $done += $read
+                $sessionDone += $read
+                $now = Get-Date
+                if (($now - $shown).TotalMilliseconds -ge 500) {
+                    $shown = $now
+                    $speed = $sessionDone / [math]::Max(($now - $sessionStart).TotalSeconds, 0.1)
+                    $percent = [int][math]::Min(100, [math]::Floor(100 * $done / [math]::Max($total, 1)))
+                    $left = if ($speed -gt 0) { ' {0:hh\:mm\:ss} left' -f [timespan]::FromSeconds([math]::Min(($total - $done) / $speed, 863999)) } else { '' }
+                    Write-Progress -Activity $activity -Status ("$percent% - $(Format-Size $done) of $(Format-Size $total), {0:N1} MB/s,$left" -f ($speed / 1MB)) -PercentComplete $percent
+                }
+                if ($total -gt 0 -and $nextLine -le 100 -and $done * 100 -ge $nextLine * $total) {
+                    Write-Info "$($name): $nextLine% ($(Format-Size $done) of $(Format-Size $total), $(Format-Elapsed $start))"
+                    $nextLine += 10
+                }
+            }
+            if ($total -gt 0 -and $done -lt $total) {
+                throw "the connection closed at $(Format-Size $done) of $(Format-Size $total)"
+            }
+            break
+        }
+        catch {
+            # The network's error, not PowerShell's "Exception calling Read" around it.
+            $reason = if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message }
+            if ($attempt -ge 5) {
+                throw "The download of $name stopped: $reason Run this again to resume it."
+            }
+            Write-Warn "The download stopped ($reason): trying again in 30 seconds."
+            Start-Sleep -Seconds 30
+        }
+        finally {
+            if ($file) { $file.Dispose() }
+            if ($stream) { $stream.Dispose() }
+            if ($response) { $response.Close() }
+            Write-Progress -Activity $activity -Completed
+        }
+    }
+    Move-Item -LiteralPath $part -Destination $Path -Force
+    Write-Info "$($name): downloaded in $(Format-Elapsed $start)."
+}
+
+# Checks a file against the hash of Veeam's KB: $true, or $false with a warning.
+function Test-VeeamFileHash([string]$Path, [object]$Release) {
+    $size = (Get-Item -LiteralPath $Path).Length
+    Write-Info "Checking its $($Release.HashAlgorithm) against Veeam's KB$(if ($size -gt 2GB) { ' (a few minutes for ' + (Format-Size $size) + ')' })..."
+    $actual = (Get-FileHash -LiteralPath $Path -Algorithm $Release.HashAlgorithm).Hash
+    if ($actual -eq $Release.Hash) {
+        Write-Ok "$($Release.HashAlgorithm) matches Veeam's KB: $actual"
+        return $true
+    }
+    Write-Warn "$($Release.HashAlgorithm) does NOT match Veeam's KB: $actual instead of $($Release.Hash)."
+    return $false
+}
+
+# What the error codes of Veeam's silent setup mean.
+$script:SetupErrors = @{
+    0 = 'Installation has been completed successfully.'; 1 = 'Product is already installed.'
+    11 = 'Unable to start the setup program, because machine reboot is pending: restart the server, then run this again.'
+    12 = 'Reboot is required to finalize prerequisites installation.'; 13 = 'Reboot is required to finalize the product installation.'
+    14 = 'Logoff is required to finalize the product installation.'; 101 = 'Failed to start the installer.'
+    102 = 'Invalid answer file provided.'; 103 = 'Invalid launch conditions (an upgrade path or a system Veeam does not support: see the release notes).'
+    104 = 'Failed to initialize setup properties.'
+    105 = 'Failed to validate setup properties (the Veeam Backup Service account password, or the SQL Server password with SQL authentication: run the setup wizard).'
+    106 = 'System configuration check detected some issues (see the setup log).'; 107 = 'Failed to install prerequisites.'
+    108 = 'Failed to install a database server.'; 109 = 'Failed to install the product.'; 110 = 'Failed to update the product.'
+    111 = 'Failed to change a service status.'; 112 = 'Failed to uninstall the product.'; 113 = 'Unexpected error occurred.'
+}
+
+# The answer file of an ISO upgrade, from the ISO's template (\Setup\Silent\AnswerFiles\VBR\VbrAnswerFile_upgrade.xml):
+# its required properties set, and the optional ones not given removed, as Veeam asks (one left empty fails the
+# upgrade). Written by itself when the template is not there.
+function New-UpgradeAnswerFile([string]$Template, [string]$Path, [System.Collections.IDictionary]$Properties) {
+    $xml = $null
+    if ($Template -and (Test-Path -LiteralPath $Template -PathType Leaf)) {
+        try { $xml = [xml](Get-Content -LiteralPath $Template -Raw) } catch { $xml = $null }
+    }
+    if (-not $xml -or $xml.DocumentElement.LocalName -ne 'unattendedInstallationConfiguration' -or @($xml.SelectNodes("//*[local-name()='property'][@name]")).Count -eq 0) {
+        $xml = [xml]'<?xml version="1.0" encoding="utf-8"?><unattendedInstallationConfiguration bundle="Vbr" mode="upgrade" version="1.0"><properties></properties></unattendedInstallationConfiguration>'
+    }
+    $xml.DocumentElement.SetAttribute('bundle', 'Vbr')
+    $xml.DocumentElement.SetAttribute('mode', 'upgrade')
+    $existing = @($xml.SelectNodes("//*[local-name()='property'][@name]"))
+    $parent = if ($existing.Count -gt 0) { $existing[0].ParentNode } else { $xml.SelectSingleNode("//*[local-name()='properties']") }
+    if (-not $parent) {
+        $parent = $xml.DocumentElement.AppendChild($xml.CreateElement('properties', $xml.DocumentElement.NamespaceURI))
+    }
+    foreach ($node in $existing) {
+        if (-not $Properties.Contains($node.GetAttribute('name'))) {
+            [void]$node.ParentNode.RemoveChild($node)
+        }
+    }
+    foreach ($name in $Properties.Keys) {
+        $node = @($parent.ChildNodes | Where-Object { $_.LocalName -eq 'property' -and $_.GetAttribute('name') -eq $name }) | Select-Object -First 1
+        if (-not $node) {
+            $node = $xml.CreateElement('property', $parent.NamespaceURI)
+            $node.SetAttribute('name', $name)
+            [void]$parent.AppendChild($node)
+        }
+        $node.SetAttribute('value', "$($Properties[$name])")
+    }
+    $xml.Save($Path)
+}
+
+# Runs an installer and waits for it: what it writes, as it comes, and a line every minute. Returns its exit code.
+function Invoke-Installer([string]$FilePath, [string]$Arguments, [string]$Activity, [string]$LogFolder) {
+    $ProgressPreference = 'Continue'
+    $output = Join-Path $LogFolder "installer_$(Get-Date -Format 'yyyyMMdd_HHmmss').out"
+    $errorOutput = "$output.err"
+    $process = Start-Process -FilePath $FilePath -ArgumentList $Arguments -PassThru -NoNewWindow -RedirectStandardOutput $output -RedirectStandardError $errorOutput
+    # Read now: without it, Windows PowerShell gives no exit code at the end.
+    $null = $process.Handle
+    $start = Get-Date
+    $shownLines = 0
+    $minutes = 0
+    while (-not $process.WaitForExit(5000)) {
+        $lines = @(Get-Content -LiteralPath $output -ErrorAction SilentlyContinue)
+        for ($i = $shownLines; $i -lt $lines.Count; $i++) { if ("$($lines[$i])".Trim()) { Write-Host "    $($lines[$i])" } }
+        $shownLines = $lines.Count
+        Write-Progress -Activity $Activity -Status "$(Format-Elapsed $start) elapsed"
+        if ([int]((Get-Date) - $start).TotalMinutes -gt $minutes) {
+            $minutes = [int]((Get-Date) - $start).TotalMinutes
+            Write-Info "$Activity`: still running ($(Format-Elapsed $start))."
+        }
+    }
+    $process.WaitForExit()
+    foreach ($file in $output, $errorOutput) {
+        $lines = @(Get-Content -LiteralPath $file -ErrorAction SilentlyContinue)
+        $from = if ($file -eq $output) { $shownLines } else { 0 }
+        for ($i = $from; $i -lt $lines.Count; $i++) { if ("$($lines[$i])".Trim()) { Write-Host "    $($lines[$i])" } }
+        Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+    }
+    Write-Progress -Activity $Activity -Completed
+    Write-Info "$Activity ended in $(Format-Elapsed $start), exit code $($process.ExitCode)."
+    return [int]$process.ExitCode
+}
+
+# The result file of Veeam's silent setup (UnattendedInstallationResult_*.xml), written after $Since: its error code
+# and message, whatever their element or attribute names.
+function Read-SetupResult([string[]]$Folders, [datetime]$Since) {
+    $file = @($Folders | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | ForEach-Object { Get-ChildItem -LiteralPath $_ -Filter 'UnattendedInstallationResult_*.xml' -File -ErrorAction SilentlyContinue } |
+        Where-Object { $_.LastWriteTime -ge $Since.AddMinutes(-1) } | Sort-Object -Property LastWriteTime -Descending | Select-Object -First 1)
+    if (-not $file) { return $null }
+    $result = [pscustomobject]@{ Path = $file[0].FullName; Code = $null; Message = '' }
+    try {
+        $xml = [xml](Get-Content -LiteralPath $file[0].FullName -Raw)
+        $items = @($xml.SelectNodes('//*') | ForEach-Object { $_; $_.Attributes })
+        foreach ($item in $items) {
+            if (-not $item) { continue }
+            $name = "$($item.LocalName)"
+            $value = if ($item -is [System.Xml.XmlAttribute]) { $item.Value } elseif (-not $item.HasChildNodes -or ($item.ChildNodes.Count -eq 1 -and $item.FirstChild -is [System.Xml.XmlText])) { $item.InnerText } else { '' }
+            if ($null -eq $result.Code -and $name -match '(?i)^(error.?code|code|result.?code|exit.?code)$' -and "$value".Trim() -match '^-?\d+$') { $result.Code = [int]"$value".Trim() }
+            elseif (-not $result.Message -and $name -match '(?i)(message|description|error)$' -and "$value".Trim()) { $result.Message = "$value".Trim() }
+        }
+    }
+    catch {
+        $result.Message = "$(Get-Content -LiteralPath $file[0].FullName -Raw -ErrorAction SilentlyContinue)".Trim()
+    }
+    return $result
+}
+
+# The update itself (see the description at the top). Returns the exit code: 0 when Veeam is up to date or was
+# updated, or nothing was to be done; 1 when it failed or a check stopped it.
+function Invoke-VeeamUpdate([string]$LogFolder, [string]$Stamp) {
+    # ---- 1. What is installed, and what to install ----
+    Write-Stage 'Step 1: the Veeam build installed here, and the newest one'
+    if (-not (Get-Service -Name 'VeeamBackupSvc' -ErrorAction SilentlyContinue)) {
+        if (@(Get-VeeamProducts | Where-Object { $_.Name -match 'Console' }).Count -gt 0) { throw 'Only the Veeam console is installed here: run this on the Veeam backup server.' }
+        throw 'Veeam Backup & Replication is not installed here (no Veeam Backup Service): run this on the Veeam backup server.'
+    }
+    $installedText = Get-VeeamInstalledBuild
+    if (-not $installedText) { throw 'The version of Veeam Backup & Replication installed here could not be read.' }
+    $installed = [version]$installedText
+    Write-Info "Installed: Veeam Backup & Replication $installed."
+    if ($LicenseFile -and -not (Test-Path -LiteralPath $LicenseFile -PathType Leaf)) { throw "-LicenseFile: $LicenseFile is not a file." }
+
+    # The file given, and the build its name says (VeeamBackup&Replication_13.2.0.193_20261126.iso).
+    $given = $null
+    $fileFromName = $null
+    if ($IsoPath) {
+        if (-not (Test-Path -LiteralPath $IsoPath -PathType Leaf)) { throw "-IsoPath: $IsoPath is not a file." }
+        $given = (Resolve-Path -LiteralPath $IsoPath).ProviderPath
+        if ((Split-Path -Leaf $given) -match '_(\d+\.\d+\.\d+\.\d+)_\d{8}(_patch|_update)?\.(iso|exe)$') {
+            $fileFromName = [pscustomobject]@{ Version = [version]$Matches[1]; Kind = $(if ($Matches[3] -eq 'exe') { 'PatchExe' } elseif ($Matches[2]) { 'PatchIso' } else { 'Iso' }) }
+        }
+        elseif ($given -notmatch '\.(iso|exe)$') {
+            throw "-IsoPath: give a Veeam ISO or patch .exe, not $(Split-Path -Leaf $given)."
+        }
+        else {
+            Write-Warn "The build of $(Split-Path -Leaf $given) is not in its name (as Veeam names its files): it is installed as given, without checking it."
+        }
+    }
+
+    $builds = $null
+    if (-not $given -or $fileFromName) {
+        try {
+            $builds = @(Get-VeeamBuildList)
+        }
+        catch {
+            if (-not $given) {
+                throw "Veeam's list of builds (https://www.veeam.com/kb2680) could not be read from this server: $($_.Exception.Message) Without internet here, download the file on another computer (KB2680 gives the KB of each build, which names its files) and give it with -IsoPath."
+            }
+            Write-Warn "Veeam's list of builds could not be read ($($_.Exception.Message)): $(Split-Path -Leaf $given) is installed without checking it."
+        }
+    }
+
+    $target = $null
+    if ($builds) {
+        $latest = Get-VeeamLatestBuilds -Builds $builds
+        $newest = @($latest.Values | Sort-Object -Property Version -Descending)[0]
+        $sameMajor = $latest["$($installed.Major)"]
+        switch -Regex ($TargetVersion) {
+            '^latest$' { $target = $sameMajor }
+            '^newest$' { $target = $newest }
+            '^\d+\.\d+\.\d+\.\d+$' {
+                $target = @($builds | Where-Object { -not $_.Appliance -and $_.Version -eq [version]$TargetVersion }) | Select-Object -First 1
+                if (-not $target) { throw "-TargetVersion $TargetVersion is not a Veeam Backup & Replication build of KB2680." }
+            }
+            default { throw "-TargetVersion: latest, newest or a build such as 13.2.0.193, not $TargetVersion." }
+        }
+        if ($fileFromName -and $TargetVersion -eq 'latest') {
+            # The file given decides.
+            $target = @($builds | Where-Object { -not $_.Appliance -and $_.Version -eq $fileFromName.Version }) | Select-Object -First 1
+            if (-not $target) { $target = [pscustomobject]@{ Version = $fileFromName.Version; Kb = ''; Date = $null } }
+        }
+        if (-not $target) { throw "KB2680 lists no build of Veeam $($installed.Major)." }
+        if ($sameMajor) {
+            $newer = if ($newest.Version.Major -gt $installed.Major) { "; newest release: $($newest.Version) ($($newest.Date.ToString('yyyy-MM-dd')))" } else { '' }
+            Write-Info "Newest of Veeam $($installed.Major): $($sameMajor.Version) ($($sameMajor.Date.ToString('yyyy-MM-dd')))$newer."
+        }
+        if ($target.Version -le $installed) {
+            Write-Ok "Veeam is up to date: $installed$(if ($TargetVersion -eq 'latest') { " is the latest build of Veeam $($installed.Major)" } else { " (target $($target.Version))" })."
+            if ($TargetVersion -eq 'latest' -and $newest.Version.Major -gt $installed.Major) {
+                Write-Info "Veeam $($newest.Version) is out: an upgrade to a new major version. Read its release notes (https://www.veeam.com/$($newest.Kb)), then run this with -TargetVersion newest."
+            }
+            return 0
+        }
+    }
+    elseif ($fileFromName) {
+        $target = [pscustomobject]@{ Version = $fileFromName.Version; Kb = ''; Date = $null }
+    }
+    if ($fileFromName -and $fileFromName.Version -le $installed) {
+        Write-Ok "$installed is installed: $(Split-Path -Leaf $given) is not newer."
+        return 0
+    }
+    $majorUpgrade = $target -and $target.Version.Major -gt $installed.Major
+    if ($target) {
+        Write-Info "To install: Veeam Backup & Replication $($target.Version)$(if ($target.Kb) { " (https://www.veeam.com/$($target.Kb))" })."
+    }
+    if ($majorUpgrade) {
+        Write-Warn "From Veeam $($installed.Major) to $($target.Version.Major): an upgrade. Check its release notes first: the upgrade path from $installed, the supported systems, the license, and that Enterprise Manager and the other Veeam products are upgraded before or with it."
+    }
+
+    # ---- 2. The file ----
+    $release = $null
+    if ($target -and $target.Kb) {
+        try {
+            $files = @(Get-VeeamReleaseFiles -Kb $target.Kb)
+            if ($given) {
+                $release = @($files | Where-Object { $_.FileName -eq (Split-Path -Leaf $given) }) | Select-Object -First 1
+            }
+            else {
+                $release = Select-VeeamFile -Files $files -Target $target.Version -Installed $installed
+                if (-not $release) { throw "https://www.veeam.com/$($target.Kb) names no file for $($target.Version)." }
+            }
+        }
+        catch {
+            if (-not $given) { throw "The files of $($target.Version) could not be read: $($_.Exception.Message) Download it from Veeam and give it with -IsoPath." }
+            Write-Warn "The files of $($target.Version) could not be read from Veeam's KB: $($_.Exception.Message)"
+        }
+    }
+    if ($given) {
+        $file = $given
+        $kind = if ($release) { $release.Kind } elseif ($fileFromName) { $fileFromName.Kind } elseif ($given -match '\.exe$') { 'PatchExe' } else { 'Iso' }
+        Write-Info "File given: $given$(if (-not $release) { " (not in Veeam's KB: its hash is not checked)" })."
+    }
+    else {
+        $kind = $release.Kind
+        $file = Join-Path $DownloadFolder $release.FileName
+        $what = if ($kind -eq 'PatchExe') { "the patch for the $($installed.Major).$($installed.Minor).$($installed.Build) line" } else { 'the full ISO' }
+        Write-Info "File: $($release.FileName), $what, from $($release.Url)"
+    }
+    if ($kind -in 'PatchIso', 'UpdateIso') {
+        throw "$(Split-Path -Leaf $file) is a patch ISO: give its patch .exe (in its Updates folder) or the full ISO with -IsoPath."
+    }
+
+    # ---- 3. Checks ----
+    Write-Stage 'Step 2: checks'
+    $stop = $false
+    $size = [long]0
+    if (-not $given -and -not (Test-Path -LiteralPath $file -PathType Leaf)) {
+        try { $size = Get-RemoteSize $release.Url } catch { Write-Warn "The size of the download could not be read: $($_.Exception.Message)" }
+        if ($size -gt 0) {
+            $partial = if (Test-Path -LiteralPath "$file.part") { (Get-Item -LiteralPath "$file.part").Length } else { 0 }
+            $free = Get-FreeSpace $DownloadFolder
+            $needed = $size - $partial + 1GB
+            if ($free -lt $needed) {
+                Write-Warn "The download needs $(Format-Size $needed) free in $DownloadFolder, which has $(Format-Size $free): free some, or choose another drive with -DownloadFolder."
+                $stop = $true
+            }
+            else { Write-Ok "Free space for the download ($(Format-Size $size)): $(Format-Size $free) in $DownloadFolder." }
+        }
+    }
+    if ($kind -eq 'Iso') {
+        $systemFree = Get-FreeSpace $env:SystemDrive
+        if ($systemFree -lt 10GB) { Write-Warn "$env:SystemDrive has $(Format-Size $systemFree) free: the upgrade needs several GB. Free some first." }
+        if ([Security.Principal.WindowsIdentity]::GetCurrent().IsSystem) {
+            Write-Warn "Veeam's silent setup does not run as SYSTEM: run this under an administrator's account."
+            $stop = $true
+        }
+    }
+    $jobs = @(Get-Process -Name 'Veeam.Backup.Manager' -ErrorAction SilentlyContinue)
+    if ($jobs.Count -gt 0) {
+        Write-Warn "$($jobs.Count) Veeam job process(es) running (Veeam.Backup.Manager): the installation stops the Veeam services, and with them the jobs."
+        if (-not $AnalyzeOnly -and -not $stop -and -not (Confirm-GoOn 'Go on, and stop the running jobs?')) { $stop = $true }
+    }
+    else { Write-Ok 'No Veeam job is running.' }
+    $pending = @(Get-PendingRestart)
+    if ($pending.Count -gt 0) {
+        Write-Warn "Windows waits for a restart ($($pending -join ', ')): Veeam's setup does not start before it. Restart the server first."
+        if (-not $AnalyzeOnly -and -not $stop -and -not (Confirm-GoOn 'Go on anyway?')) { $stop = $true }
+    }
+    if ($kind -eq 'Iso' -and @(Get-VeeamProducts | Where-Object { $_.Name -match 'Enterprise Manager' }).Count -gt 0) {
+        Write-Warn 'Veeam Backup Enterprise Manager is also on this server: it must be upgraded first, with the setup wizard of the ISO. This script upgrades Veeam Backup & Replication only.'
+        if (-not $AnalyzeOnly -and -not $stop -and -not (Confirm-GoOn 'Go on without upgrading Enterprise Manager?')) { $stop = $true }
+    }
+    $account = "$((Get-CimInstance -ClassName Win32_Service -Filter "Name='VeeamBackupSvc'" -ErrorAction SilentlyContinue).StartName)"
+    $customAccount = $account -and $account -notmatch '(?i)^(LocalSystem|NT AUTHORITY\\SYSTEM|\.\\LocalSystem)$'
+    if ($customAccount -and $kind -eq 'Iso') {
+        $silentNote = if ($Silent) { ', which -Silent cannot ask: if the setup fails with error 105, run this without -Silent' } else { '' }
+        Write-Warn "The Veeam Backup Service runs as $($account): the upgrade may need its password$silentNote."
+    }
+    if (Test-VeeamUpdaterVersion "$installed") {
+        Write-Info 'Veeam Updater (Veeam 13.1 and later) also installs updates on this server, at the time set in its settings (in the web UI): this script installs now.'
+    }
+    if ($AnalyzeOnly) {
+        Write-Info 'Nothing was downloaded or installed (-AnalyzeOnly).'
+        return 0
+    }
+    if ($stop) {
+        Write-Warn 'Nothing was installed.'
+        return 1
+    }
+    if (-not $Silent) {
+        $what = "$(Split-Path -Leaf $file)$(if ($majorUpgrade) { ' (an upgrade to a new major version)' })"
+        if (-not (Read-YesNo "Install $what now? It accepts Veeam's license agreements and stops the Veeam services while it runs")) {
+            Write-Info 'Nothing was installed.'
+            return 0
+        }
+    }
+    $servicePassword = $null
+    if ($customAccount -and $kind -eq 'Iso' -and -not $Silent) {
+        $secure = Read-Host -Prompt "Password of $account, for the Veeam Backup Service (Enter if the setup does not need it)" -AsSecureString
+        if ($secure.Length -gt 0) { $servicePassword = $secure }
+    }
+
+    # ---- 4. Configuration backup ----
+    if ($SkipConfigurationBackup) {
+        Write-Info 'No configuration backup (-SkipConfigurationBackup).'
+    }
+    else {
+        Write-Stage 'Step 3: configuration backup (the Configuration Backup job of Veeam)'
+        $backup = $null
+        $backupError = ''
+        try { $backup = Invoke-ConfigurationBackup -LogFolder $LogFolder } catch { $backupError = $_.Exception.Message }
+        if ($backup) { foreach ($line in $backup.Lines) { Write-Host "    $line" } }
+        if ($backup -and $backup.Result -match '^(Success|Warning)$') {
+            Write-Ok "Configuration backup: $($backup.Result)."
+        }
+        else {
+            $why = if ($backupError) { $backupError } elseif ($backup -and $backup.Result) { "result $($backup.Result)" } else { 'no result' }
+            Write-Warn "The configuration backup failed ($why)."
+            $goOn = if ($Silent) { $false } else { Read-YesNo 'Go on without a configuration backup?' }
+            if (-not $goOn) {
+                Write-Warn "Nothing was installed.$(if ($Silent) { ' Fix the Configuration Backup job, or run this with -SkipConfigurationBackup.' })"
+                return 1
+            }
+        }
+    }
+
+    # ---- 5. Download and check ----
+    $downloaded = $false
+    if ($release) {
+        Write-Stage "Step 4: $(if ($given) { 'checking the file given' } else { "downloading $($release.FileName)" })"
+        if (-not $given -and (Test-Path -LiteralPath $file -PathType Leaf)) {
+            Write-Info "$file is already here."
+            if (-not (Test-VeeamFileHash -Path $file -Release $release)) {
+                Remove-Item -LiteralPath $file -Force
+                Write-Info 'It is downloaded again.'
+            }
+        }
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
+            Save-VeeamDownload -Url $release.Url -Path $file -Size $size
+            $downloaded = $true
+            if (-not (Test-VeeamFileHash -Path $file -Release $release)) {
+                Remove-Item -LiteralPath $file -Force
+                throw 'The file downloaded is not the one Veeam published: deleted. Run this again.'
+            }
+        }
+        elseif ($given -and -not (Test-VeeamFileHash -Path $file -Release $release)) {
+            throw "$file is not the file Veeam published: nothing was installed."
+        }
+    }
+
+    # ---- 6. Installation ----
+    Write-Stage "Step 5: installing $(Split-Path -Leaf $file) (often 15 to 60 minutes; the Veeam services stop meanwhile)"
+    $installStart = Get-Date
+    $needsRestart = $false
+    $setupFailed = $false
+    if ($kind -eq 'PatchExe') {
+        $log = Join-Path $LogFolder "patch_$Stamp.log"
+        $code = Invoke-Installer -FilePath $file -Arguments "/silent /noreboot /log `"$log`" VBR_AUTO_UPGRADE=`"1`"" -Activity 'Veeam patch' -LogFolder $LogFolder
+        switch ($code) {
+            0 { Write-Ok 'The patch installed.' }
+            3010 { Write-Ok 'The patch installed.'; $needsRestart = $true }
+            default { $setupFailed = $true; Write-Warn "The patch failed (exit code $code). Its log: $log" }
+        }
+    }
+    else {
+        $answerFile = Join-Path $LogFolder "answer_$Stamp.xml"
+        $image = Mount-DiskImage -ImagePath $file -StorageType ISO -PassThru
+        try {
+            $letter = $null
+            for ($i = 0; $i -lt 20 -and -not $letter; $i++) {
+                $letter = ($image | Get-Volume -ErrorAction SilentlyContinue).DriveLetter
+                if (-not $letter) { Start-Sleep -Milliseconds 500 }
+            }
+            if (-not $letter) { throw "The ISO $file was mounted without a drive letter." }
+            $setup = "$($letter):\Setup\Silent\Veeam.Silent.Install.exe"
+            if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) { throw "$setup is not on this ISO: is it Veeam Backup & Replication's?" }
+            $properties = [ordered]@{
+                ACCEPT_EULA = '1'; ACCEPT_LICENSING_POLICY = '1'; ACCEPT_THIRDPARTY_LICENSES = '1'; ACCEPT_REQUIRED_SOFTWARE = '1'
+                VBR_AUTO_UPGRADE = '1'; REBOOT_IF_REQUIRED = '0'
+            }
+            if ($LicenseFile) { $properties.VBR_LICENSE_FILE = (Resolve-Path -LiteralPath $LicenseFile).ProviderPath }
+            if ($servicePassword) { $properties.VBR_SERVICE_PASSWORD = [Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($servicePassword)) }
+            New-UpgradeAnswerFile -Template "$($letter):\Setup\Silent\AnswerFiles\VBR\VbrAnswerFile_upgrade.xml" -Path $answerFile -Properties $properties
+            $code = Invoke-Installer -FilePath $setup -Arguments "/AnswerFile `"$answerFile`" /SkipNetworkLogonErrors /LogFolder `"$LogFolder`"" -Activity 'Veeam setup' -LogFolder $LogFolder
+            $result = Read-SetupResult -Folders @($LogFolder, (Join-Path $env:ProgramData 'Veeam\Setup\Temp')) -Since $installStart
+            $resultCode = if ($result -and $null -ne $result.Code) { $result.Code } else { $null }
+            if ($result) {
+                $meaning = if ($null -ne $resultCode -and $script:SetupErrors.ContainsKey($resultCode)) { $script:SetupErrors[$resultCode] } else { $result.Message }
+                Write-Info "Setup result$(if ($null -ne $resultCode) { " $resultCode" }): $meaning ($($result.Path))"
+            }
+            if ($code -in 3010, 3011 -or $resultCode -in 12, 13, 14) { $needsRestart = $true }
+            if ($code -notin 0, 3010, 3011 -or ($null -ne $resultCode -and $resultCode -notin 0, 1, 12, 13, 14)) {
+                $setupFailed = $true
+                $meaning = if ($script:SetupErrors.ContainsKey($code)) { ": $($script:SetupErrors[$code])" } else { '' }
+                Write-Warn "Veeam's setup failed (exit code $code$meaning). Its logs: $LogFolder and $(Join-Path $env:ProgramData 'Veeam\Setup\Temp')"
+            }
+        }
+        finally {
+            # It may hold a password.
+            Remove-Item -LiteralPath $answerFile -Force -ErrorAction SilentlyContinue
+            Dismount-DiskImage -ImagePath $file -ErrorAction SilentlyContinue | Out-Null
+        }
+    }
+
+    # ---- 7. Result ----
+    Write-Stage 'Step 6: the build installed now'
+    $after = Get-VeeamInstalledBuild
+    Write-Info "Installed now: Veeam Backup & Replication $after (before: $installed)."
+    $reached = if ($target) { $after -and [version]$after -ge $target.Version } else { $after -and [version]$after -gt $installed }
+    $exitCode = 1
+    if ($reached -and -not $setupFailed) {
+        Write-Ok "Veeam Backup & Replication updated from $installed to $after in $(Format-Elapsed $installStart). The components of the backup infrastructure are upgraded once the Veeam Backup Service starts: check them in the console."
+        $exitCode = 0
+        if ($downloaded -and -not $KeepDownload) {
+            Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+            Write-Info "Deleted the download (-KeepDownload keeps it): $file"
+        }
+    }
+    elseif ($reached) {
+        Write-Warn "The build is $after, but the setup reported an error: check its logs."
+    }
+    else {
+        Write-Warn "Veeam Backup & Replication is still $after$(if ($target) { ", not $($target.Version)" }): the installation did not complete. Logs: $LogFolder"
+    }
+    if ($needsRestart -or @(Get-PendingRestart).Count -gt 0) {
+        Write-Warn 'Restart the server to finish the installation (this script never restarts it).'
+    }
+    return $exitCode
+}
+
+# ----------------- Run -----------------
+
+if ($MyInvocation.InvocationName -ne '.') {
+    $ErrorActionPreference = 'Stop'
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if (-not $isAdmin) { throw 'Run this script from an elevated PowerShell session (Run as Administrator).' }
+    $releases = Join-Path $PSScriptRoot 'VeeamReleases.ps1'
+    if (-not (Test-Path -LiteralPath $releases -PathType Leaf)) { throw 'VeeamReleases.ps1 is missing next to this script: run .\Start.ps1 -UpdateOnly.' }
+    . $releases
+    $logs = Join-Path $env:ProgramData 'MOSE\Update-Veeam'
+    New-Item -ItemType Directory -Path $logs -Force | Out-Null
+    New-Item -ItemType Directory -Path $DownloadFolder -Force | Out-Null
+    $runStamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+    $transcript = $false
+    try { Start-Transcript -LiteralPath (Join-Path $logs "Update-Veeam_$runStamp.log") | Out-Null; $transcript = $true } catch { }
+    $exitCode = 1
+    try {
+        $exitCode = @(Invoke-VeeamUpdate -LogFolder $logs -Stamp $runStamp)[-1]
+    }
+    catch {
+        Write-Warn $_.Exception.Message
+        $exitCode = 1
+    }
+    finally {
+        if ($transcript) { try { Stop-Transcript | Out-Null } catch { } }
+    }
+    exit $exitCode
+}
