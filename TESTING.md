@@ -67,6 +67,16 @@ What no test on one computer can show. Tick each item, note what went wrong in t
 - [ ] Veeam jobs running and a pending restart stop a `-Silent` run; a failed configuration backup too.
 - [ ] A server without Internet: the file given with `-IsoPath`.
 
+## Veeam antivirus exclusions
+
+`Set-VeeamAvExclusions.ps1` was tested on 2026-12-11 against Veeam KB1999 (modified 2026-04-29), with Microsoft Defender, the registry, the services, Veeam's repository list and PowerShell remoting stood in. The 58 checks covered: the list for a 13 backup server, a 12.3 proxy, Enterprise Manager and an unknown version; folders inside others left out; patterns and variables matched; added, refused, not kept, hidden and policy-managed exclusions; other security software; servers named twice or not reachable; the exit codes. The Script Manager's **Silent tools** box was tested with the real window built but not shown. What only real servers can show:
+
+- [ ] `-AnalyzeOnly` on a 13 backup server and on a 12.3 one: the components, the catalog, vPower NFS and PostgreSQL folders, and the repositories read from Veeam (`Get-VBRBackupRepository`: their path and server) are right.
+- [ ] The exclusions added to Defender (`Get-MpPreference`), and kept by a Defender with tamper protection; the patterns (`C:\Users\*\AppData\Local\Veeam\Backup`, `...\VeeamForeignSessionContext*\`) shown as added.
+- [ ] `-ManagedServers` from the backup server: its Windows proxies and repositories found (`Get-VBRServer -Type Windows`) and set over WinRM, each with its repository folders.
+- [ ] A server with ESET, Sophos or SentinelOne: named, and its list file right for that console.
+- [ ] The Script Manager: **Silent tools** ticked runs a tool with `-Silent`, unticked without.
+
 ## To do
 
 - Commvault Cloud: how the storage used evolved over one year.

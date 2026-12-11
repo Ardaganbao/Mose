@@ -218,7 +218,7 @@ $list.HideSelection = $false
 $list.Dock = "Top"
 $list.Height = 340
 $list.Groups.Add("Scripts", "Reports: run with Start.ps1 when checked") | Out-Null
-$list.Groups.Add("Tools", "Tools: run only when started here") | Out-Null
+$list.Groups.Add("Tools", "Tools: run only when started here (tick Silent tools for -Silent)") | Out-Null
 $list.Columns.Add("Script (checked = runs with Start.ps1)", 320) | Out-Null
 $list.Columns.Add("Status", 200) | Out-Null
 $list.Columns.Add("Last run", 180) | Out-Null
@@ -237,28 +237,65 @@ function Add-Button {
     $buttons.Controls.Add($button)
 }
 
+# Whether a script has a -Silent parameter, read from its param() block without running it.
+function Test-SilentParameter {
+    param(
+        [string]$Path
+    )
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return $false
+    }
+
+    $tokens = $null
+    $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errors)
+    if (-not $ast.ParamBlock) {
+        return $false
+    }
+
+    return @($ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq "Silent" }).Count -gt 0
+}
+
 function Start-ScriptItem {
     param(
         [object]$Item
     )
 
-    # A tool changes this computer, and a double-click is enough to start it.
-    if ($Item.Tag -eq "Tool") {
-        $answer = [System.Windows.Forms.MessageBox]::Show("Run $($Item.Text) on this computer now?", "Script Manager", "YesNo", "Warning", "Button2")
-        if ($answer -ne "Yes") {
-            return
-        }
-    }
-
-    # A tool can be listed with its options, e.g. "Clean-WinSxS.ps1 -Silent".
+    # A tool can be listed with its options, e.g. "Clean-WinSxS.ps1 -AnalyzeOnly".
     $file = $Item.Text
     $arguments = ""
     if ($file -match '^(.+?\.ps1)\s+(.+)$') {
         $file = $Matches[1]
         $arguments = $Matches[2]
     }
+    $path = Join-Path $PSScriptRoot $file
 
-    Add-Job -Label $Item.Text -Path (Join-Path $PSScriptRoot $file) -Arguments $arguments -Item $Item
+    # A tool changes this computer, and a double-click is enough to start it.
+    if ($Item.Tag -eq "Tool") {
+        $note = ""
+        if ($silentBox.Checked) {
+            if ($arguments -match '(^|\s)-Silent\b') {
+                $note = "`r`n`r`nSilent: it asks nothing, it checks and fixes what it can."
+            }
+            elseif (Test-SilentParameter $path) {
+                $arguments = "$arguments -Silent".Trim()
+                $note = "`r`n`r`nSilent: it asks nothing, it checks and fixes what it can."
+            }
+            else {
+                $note = "`r`n`r`n$file has no -Silent: it runs as usual, with its questions."
+            }
+        }
+        $label = "$file $arguments".Trim()
+        $answer = [System.Windows.Forms.MessageBox]::Show("Run $label on this computer now?$note", "Script Manager", "YesNo", "Warning", "Button2")
+        if ($answer -ne "Yes") {
+            return
+        }
+        Add-Job -Label $label -Path $path -Arguments $arguments -Item $Item
+        return
+    }
+
+    Add-Job -Label $Item.Text -Path $path -Arguments $arguments -Item $Item
 }
 
 Add-Button "Run selected" {
@@ -273,6 +310,15 @@ Add-Button "Run selected" {
 Add-Button "Run all turned on" {
     @($list.CheckedItems) | ForEach-Object { Start-ScriptItem $_ }
 }
+
+# Ticked: a tool started here gets -Silent, when it has it. Unticked each time the window opens.
+$silentBox = New-Object System.Windows.Forms.CheckBox
+$silentBox.Text = "Silent tools (-Silent)"
+$silentBox.AutoSize = $true
+$silentBox.Margin = New-Object System.Windows.Forms.Padding(8, 7, 8, 3)
+$buttons.Controls.Add($silentBox)
+$tips = New-Object System.Windows.Forms.ToolTip
+$tips.SetToolTip($silentBox, "Tools started while this is ticked run with -Silent: they ask nothing, they check and fix what they can.")
 
 # Opens in its own window, like the reports, to ask for the servers and credentials.
 Add-Button "Configure client" {

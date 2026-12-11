@@ -132,8 +132,9 @@ param(
     [Parameter()]
     [switch]$CleanWinSxS,
 
-    # With -ForceOnlineWU, -ForceWSUSWU, -CleanWUBackup, -RepairWindows, -CleanWinSxS, -InstallWinget or
-    # -UpdateVeeam: the tool asks nothing, it checks and fixes what it can (each tool says how; README, "Silent runs").
+    # With -ForceOnlineWU, -ForceWSUSWU, -CleanWUBackup, -RepairWindows, -CleanWinSxS, -InstallWinget, -UpdateVeeam
+    # or -VeeamAvExclusions: the tool asks nothing, it checks and fixes what it can (each tool says how; README,
+    # "Silent runs").
     [Parameter()]
     [switch]$Silent,
 
@@ -148,6 +149,12 @@ param(
     # As administrator.
     [Parameter()]
     [switch]$UpdateVeeam,
+
+    # On a Veeam server: check the antivirus exclusions Veeam needs (KB1999) and add the missing ones to
+    # Microsoft Defender after a confirmation (Set-VeeamAvExclusions.ps1), after updating, instead of the report.
+    # As administrator.
+    [Parameter()]
+    [switch]$VeeamAvExclusions,
 
     # Run the IT audit of a client (Audit.ps1) after updating, instead of the report. The audit scripts
     # are downloaded the first time. The audit opens in a window by default; -Console runs it in the terminal.
@@ -213,7 +220,7 @@ param(
 )
 
 # Before the update, so that nothing runs for a mistake.
-$updateTools = @('ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'InstallWinget', 'UpdateVeeam' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" })
+$updateTools = @('ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'InstallWinget', 'UpdateVeeam', 'VeeamAvExclusions' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" })
 if ($updateTools.Count -gt 1) {
     throw "Only one at a time: $($updateTools -join ', ')."
 }
@@ -221,7 +228,7 @@ if ($WsusServer -and -not $ForceWSUSWU) {
     throw "-WsusServer goes with -ForceWSUSWU."
 }
 if ($Silent -and $updateTools.Count -eq 0) {
-    throw "-Silent goes with -ForceOnlineWU, -ForceWSUSWU, -CleanWUBackup, -RepairWindows, -CleanWinSxS, -InstallWinget or -UpdateVeeam."
+    throw "-Silent goes with -ForceOnlineWU, -ForceWSUSWU, -CleanWUBackup, -RepairWindows, -CleanWinSxS, -InstallWinget, -UpdateVeeam or -VeeamAvExclusions."
 }
 foreach ($name in 'ForceReboot', 'NoReboot') {
     if ($PSBoundParameters.ContainsKey($name) -and -not ($ForceOnlineWU -or $ForceWSUSWU)) {
@@ -234,12 +241,12 @@ if ($PSBoundParameters.ContainsKey('TargetVersion') -and -not ($ForceOnlineWU -o
 if ($ForceReboot -and $NoReboot) {
     throw "-ForceReboot and -NoReboot don't go together."
 }
-if ($MultiClientMode -and ($Gui -or $Keeper -or $Skills -or $Audit -or $ForceOnlineWU -or $ForceWSUSWU -or $CleanWUBackup -or $RepairWindows -or $CleanWinSxS -or $InstallWinget -or $UpdateVeeam -or $UpdateOnly)) {
-    $with = @('Gui', 'Keeper', 'Skills', 'Audit', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'InstallWinget', 'UpdateVeeam', 'UpdateOnly' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" }) -join ', '
+if ($MultiClientMode -and ($Gui -or $Keeper -or $Skills -or $Audit -or $ForceOnlineWU -or $ForceWSUSWU -or $CleanWUBackup -or $RepairWindows -or $CleanWinSxS -or $InstallWinget -or $UpdateVeeam -or $VeeamAvExclusions -or $UpdateOnly)) {
+    $with = @('Gui', 'Keeper', 'Skills', 'Audit', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'InstallWinget', 'UpdateVeeam', 'VeeamAvExclusions', 'UpdateOnly' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" }) -join ', '
     throw "-MultiClientMode goes with the report (alone, or with -DryRun, -DebugLog, -Only, -Choose or -OutRTF) and with -Configure, not with $with."
 }
-if ($OutRTF -and ($Gui -or $Keeper -or $Skills -or $Audit -or $ForceOnlineWU -or $ForceWSUSWU -or $CleanWUBackup -or $RepairWindows -or $CleanWinSxS -or $InstallWinget -or $UpdateVeeam -or $UpdateOnly -or $Configure)) {
-    $with = @('Gui', 'Keeper', 'Skills', 'Audit', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'InstallWinget', 'UpdateVeeam', 'UpdateOnly', 'Configure' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" }) -join ', '
+if ($OutRTF -and ($Gui -or $Keeper -or $Skills -or $Audit -or $ForceOnlineWU -or $ForceWSUSWU -or $CleanWUBackup -or $RepairWindows -or $CleanWinSxS -or $InstallWinget -or $UpdateVeeam -or $VeeamAvExclusions -or $UpdateOnly -or $Configure)) {
+    $with = @('Gui', 'Keeper', 'Skills', 'Audit', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'InstallWinget', 'UpdateVeeam', 'VeeamAvExclusions', 'UpdateOnly', 'Configure' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" }) -join ', '
     throw "-OutRTF goes with the report (alone, or with -DryRun, -DebugLog, -Only, -Choose or -MultiClientMode), not with $with."
 }
 
@@ -507,6 +514,8 @@ elseif (-not $Quiet) {
     Write-Host "  .\Start.ps1 -InstallWinget  Install winget or update it to its latest version (as administrator: for every user)" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -UpdateVeeam  As administrator, on a Veeam server: install Veeam's newest patch or release of its" -ForegroundColor DarkGray
     Write-Host "                           version (-TargetVersion newest: a new major version too), downloaded and checked" -ForegroundColor DarkGray
+    Write-Host "  .\Start.ps1 -VeeamAvExclusions  As administrator, on a Veeam server: check the antivirus exclusions Veeam" -ForegroundColor DarkGray
+    Write-Host "                           needs (KB1999) and add the missing ones to Microsoft Defender, after a confirmation" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -RepairWindows -Silent  Any of these tools without a question: it checks, then fixes what it can" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -Audit     Audit a client's network, AD, servers, Microsoft 365 and domains (opens the audit window)" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -Audit -Console  The same in the terminal instead of the window" -ForegroundColor DarkGray
@@ -833,6 +842,11 @@ if ($UpdateVeeam) {
         $veeamParameters.TargetVersion = $TargetVersion
     }
     & (Join-Path $PSScriptRoot "Update-Veeam.ps1") @veeamParameters
+    return
+}
+
+if ($VeeamAvExclusions) {
+    & (Join-Path $PSScriptRoot "Set-VeeamAvExclusions.ps1") -Silent:$Silent
     return
 }
 

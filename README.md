@@ -34,6 +34,7 @@ Keep it that way: never commit a client name, IP address, host name or user name
 | `latest-versions.json` | The latest ESXi, StorMagic, DSM, Windows Server and Veeam versions, for the [inventory tables'](#inventory-tables) check marks when they can't be read online. |
 | `VeeamReleases.ps1` | What Veeam publishes about its releases (the builds of KB2680, the files and hashes of each release's KB) and the state of Veeam Updater on a Veeam server; used by the report and `Update-Veeam.ps1`. |
 | `Update-Veeam.ps1` | [Updates Veeam Backup & Replication](#update-veeam) on a Veeam server: its newest patch or release, downloaded from Veeam and checked, installed silently. |
+| `Set-VeeamAvExclusions.ps1` | [Checks the antivirus exclusions Veeam needs](#veeam-antivirus-exclusions) (Veeam KB1999) on a Veeam server and its other Veeam servers, and adds the missing ones to Microsoft Defender. |
 | `iloreport.ps1`, `IDRAC.ps1`, `BMCreport.ps1` | Modules: HPE iLO, Dell iDRAC, Lenovo BMC. |
 | `nas2.ps1` | Module: Synology NAS. |
 | `stormagicHealth.ps1` | Module: StorMagic SvSAN. |
@@ -204,6 +205,7 @@ cd $HOME\Mose
 .\Start.ps1 -CleanWinSxS    # as administrator: update, then clean the component store (DISM /ResetBase), after a confirmation
 .\Start.ps1 -InstallWinget  # update, then install winget or update it to its latest version (as administrator: for every user)
 .\Start.ps1 -UpdateVeeam    # as administrator on a Veeam server: update, then install Veeam's newest patch or release of its version (see Update Veeam)
+.\Start.ps1 -VeeamAvExclusions  # as administrator on a Veeam server: update, then check the antivirus exclusions Veeam needs and add the missing ones to Defender
 .\Start.ps1 -RepairWindows -Silent  # any of the tools above without a question: it checks, then fixes what it can (see Silent runs)
 .\Start.ps1 -Audit       # update, then the IT audit of a client in a window (see IT audit)
 .\Start.ps1 -Audit -Console  # the same in the terminal instead of the window
@@ -223,7 +225,8 @@ cd $HOME\Mose
 - `-CleanWinSxS` (or `Clean-WinSxS.ps1` in the Script Manager) shows DISM's analysis of the component store (`C:\Windows\WinSxS`: its real size, what can be cleaned), then after a confirmation runs `DISM /Online /Cleanup-Image /StartComponentCleanup /ResetBase` with its progress, and says the space freed on C:. With `/ResetBase`, the updates installed so far can no longer be uninstalled: `-KeepUninstall` cleans without it (it frees less), `-AnalyzeOnly` only analyzes, `-Force` does not ask, and `-Silent` cleans only when DISM recommends it (see Silent runs).
 - `-InstallWinget` (or `Install-Winget.ps1` in the Script Manager) installs winget, the Windows Package Manager, or updates it: it shows the winget of the computer and the latest version on GitHub (microsoft/winget-cli), and when they differ downloads it (about 200 MB, with the packages it needs when they are missing: VCLibs and the Windows App Runtime, about 90 MB more), each file with its progress and checked against its SHA-256, then installs it. As administrator it is installed for every user of the computer (provisioned, new users included) and for this one, otherwise for this Windows user only. Windows 10 1809, Windows Server 2019 and later. `.\Install-Winget.ps1 -Force` installs it again even when it is up to date, e.g. to repair it.
 - `-UpdateVeeam` (or `Update-Veeam.ps1` in the Script Manager) updates Veeam Backup & Replication on the Veeam server it runs on: see [Update Veeam](#update-veeam). `-TargetVersion newest` (or a build, `13.2.0.193`) goes with it too.
-- **Silent runs.** Each of these tools takes `-Silent`: it asks nothing, for a run nobody watches (a remote session, a scheduled task, many computers). It checks, then fixes what it can, as answering yes would, except what needs a word typed, and it never restarts the computer unless asked to. With `Start.ps1`: `.\Start.ps1 -RepairWindows -Silent` (with `-ForceOnlineWU`, `-ForceWSUSWU`, `-CleanWUBackup`, `-RepairWindows`, `-CleanWinSxS`, `-InstallWinget` or `-UpdateVeeam`). The Script Manager lists the silent ones as tools of their own, e.g. **Repair-Windows.ps1 -Silent**.
+- `-VeeamAvExclusions` (or `Set-VeeamAvExclusions.ps1` in the Script Manager) checks the antivirus exclusions Veeam needs on the Veeam server it runs on and adds the missing ones to Microsoft Defender: see [Veeam antivirus exclusions](#veeam-antivirus-exclusions).
+- **Silent runs.** Each of these tools takes `-Silent`: it asks nothing, for a run nobody watches (a remote session, a scheduled task, many computers). It checks, then fixes what it can, as answering yes would, except what needs a word typed, and it never restarts the computer unless asked to. With `Start.ps1`: `.\Start.ps1 -RepairWindows -Silent` (with `-ForceOnlineWU`, `-ForceWSUSWU`, `-CleanWUBackup`, `-RepairWindows`, `-CleanWinSxS`, `-InstallWinget`, `-UpdateVeeam` or `-VeeamAvExclusions`). In the Script Manager, tick **Silent tools** before starting a tool: it then runs with `-Silent`, and the confirmation says so (a script without `-Silent` runs as usual, and the confirmation says that too). The box is unticked each time the window opens.
   - `Force-Online-WU.ps1` and `Force-WSUS-Client.ps1`: the target version is the one proposed (what Enter takes), unless `-TargetVersion` (`keep` stays on the version the computer has); the fixes asked with [y/N] are made; the computer is not restarted unless `-ForceReboot`. `Force-WSUS-Client.ps1` takes the WSUS server this computer is set to (with its port and HTTPS) unless `-WsusServer`, and stops when there is none. Without `-Silent`, it now proposes that server when `-WsusServer` is not given.
   - `Test-UpgradeReadiness.ps1`: the fixes asked with [y/N] are made (TPM prepared, C: extended into free space of its disk, Windows Update backups older than a day deleted), and Windows checks the computer again when its last check is old or the fixes changed something. The MBR2GPT conversion, asked with `CONVERT`, is only said: the firmware must be switched to UEFI before the next start, so it is never done unwatched.
   - `Clean-WU-Backup.ps1`: deletes the backups, as `-Force` (`-OlderThanDays` still applies).
@@ -231,6 +234,7 @@ cd $HOME\Mose
   - `Clean-WinSxS.ps1`: DISM analyzes the store, which is cleaned only when the analysis recommends it (`Component Store Cleanup Recommended : Yes`, read in the language of Windows); otherwise nothing is done.
   - `Install-Winget.ps1` asks nothing anyway: `-Silent` changes nothing there.
   - `Update-Veeam.ps1`: installs the newest build of the major version installed (or `-TargetVersion`) when every check passes and the configuration backup succeeded. It stops instead, installing nothing, when Veeam jobs are running, Windows waits for a restart, Enterprise Manager is on the server (for an ISO), or the configuration backup fails; `-Force` goes on despite the first three, `-SkipConfigurationBackup` without the backup.
+  - `Set-VeeamAvExclusions.ps1`: adds the missing exclusions to Microsoft Defender wherever Defender applies the exclusions set on the computer (not when a policy manages them).
 - The report asks for the SecretStore vault password.
 - From the Script Manager, the report and the configuration open in their own window to ask for it. The output also appears at the bottom of the Script Manager.
 - The report is saved next to the scripts as `<Client>_Report_<yyyy-MM-dd>.md` and opened in Notepad.
@@ -256,6 +260,23 @@ cd $HOME\Mose
 7. It reads the build installed after it, deletes the download (`-KeepDownload` keeps it) and says when the server must restart: it never restarts it.
 
 `-AnalyzeOnly` stops after the checks. Without Internet on the server, download the file named by the KB elsewhere and give it with `-IsoPath` (an ISO or a patch .exe): its hash is still checked when the KB can be read. Veeam's silent setup refuses to run as SYSTEM, so a scheduled task must run under an administrator's account. A transcript of each run, the setup logs and the patch's log are in `C:\ProgramData\MOSE\Update-Veeam`. On Veeam 13.1 and later, Veeam Updater also installs updates on its own schedule (see [Veeam version and Veeam Updater](#veeam-version-and-veeam-updater)): this script installs now.
+
+## Veeam antivirus exclusions
+
+`Set-VeeamAvExclusions.ps1` (`.\Start.ps1 -VeeamAvExclusions`, or **Set-VeeamAvExclusions.ps1** in the Script Manager) checks the antivirus exclusions of [Veeam KB1999](https://www.veeam.com/kb1999) on a Veeam server, as an administrator:
+
+1. The Veeam components installed (Programs and Features) give the list: the backup server's folders, the console's, Enterprise Manager's, and those of each package of a proxy or repository (Installer Service, Backup Transport, Mount Service, vPower NFS, WAN accelerator, tape, Threat Hunter...). The paths that differ between versions (`Backup Transport`, the `veeamflr-*.flat` files) follow the version installed. From the registry: the guest catalog (`CatalogPath`), the vPower NFS folder (`RootFolder`), a log folder moved (`LogDirectory`). The local PostgreSQL of the configuration database. On the backup server, the folders of its Windows backup repositories, read with the Veeam PowerShell module. A folder inside another one of the list is left out, as excluded with it.
+2. The antivirus: Microsoft Defender (on, passive or off, its exclusions, a policy `DisableLocalAdminMerge` that ignores the ones set on the computer, or `HideExclusionsFromLocalAdmins` that hides them), and other security software, by its running services (ESET, Sophos, SentinelOne, CrowdStrike, Trend Micro, Bitdefender, Kaspersky...).
+3. Each exclusion needed, present in Defender (itself, a folder above it, or a pattern matching it) or missing.
+4. After a confirmation, the missing ones are added to Defender (`Add-MpPreference -ExclusionPath`), then read again: an exclusion Defender did not keep (tamper protection for exclusions, from Intune or Defender for Endpoint) is said.
+
+Other security software is set in its own console: the script cannot reach it, and saves the list, with why each one is needed, in `C:\ProgramData\MOSE\Veeam-AvExclusions\<computer>.txt`, with a transcript of each run. When a policy (GPO, Intune) manages Defender's exclusions, the script adds nothing and says to add them there.
+
+- `C:\VeeamFLR`, where Veeam mounts the disks of backups for restores, is left out by default: Defender skips an excluded folder even when Veeam asks it to scan it (SureBackup's malware scan, Scan Backup, secure restore). Veeam advises excluding it when those scans are not used: `-IncludeVeeamFlr`.
+- `-ComputerName proxy01,repo01` also checks and sets those servers over PowerShell remoting (WinRM), and from the backup server `-ManagedServers` takes every Windows server of the backup infrastructure; their repositories' folders come from the backup server. `-Credential` for another account.
+- `-ExtraPath` adds folders the script cannot know: a repository Veeam does not list here, the cache of a WAN accelerator or a CDP proxy, an instant recovery write cache moved elsewhere (by default it is in `C:\ProgramData\Veeam`, already excluded).
+- `-AnalyzeOnly` only checks. Exit code 0 when every exclusion needed is in Defender at the end (or Defender is not used there), 1 when some are missing or a server could not be read.
+- Not covered: the guest OS of the machines Veeam backs up (KB1999's application-aware processing folders), SQL Server's own exclusions when it holds the configuration database (said when SQL Server runs on the backup server), and Linux servers.
 
 ## Report layout
 
@@ -492,7 +513,7 @@ Put the script next to `Start.ps1`, then add its name to `updater.config.json`, 
 - `Tools`: it only runs when started in the Script Manager, after a confirmation. It can't be checked, so neither `.\Start.ps1` nor **Run all turned on** runs it. For scripts that change the computer, such as `Force-Online-WU.ps1`.
 - `Scripts`: `.\Start.ps1` also runs it, on every computer where it was not unchecked.
 
-It runs without parameters, in a window of its own that asks for its mandatory ones. A tool can also be listed with its options after its name, e.g. `"Clean-WinSxS.ps1 -Silent"` in `Tools` (not in `Files`): the Script Manager shows it as a tool of its own and runs the script with them. A script that needs administrator rights needs the Script Manager started from a PowerShell run as administrator.
+It runs without parameters, in a window of its own that asks for its mandatory ones. A tool whose `param()` has `-Silent` gets it when **Silent tools** is ticked: no other entry is needed. A tool can also be listed with other options after its name, e.g. `"Clean-WinSxS.ps1 -AnalyzeOnly"` in `Tools` (not in `Files`): the Script Manager shows it as a tool of its own and runs the script with them. A script that needs administrator rights needs the Script Manager started from a PowerShell run as administrator.
 
 ## Add a module
 
