@@ -354,6 +354,30 @@ function New-UpgradeAnswerFile([string]$Template, [string]$Path, [System.Collect
     $xml.Save($Path)
 }
 
+# The text of a file another program wrote or is still writing: UTF-16 (with or without its mark), UTF-8 or the
+# system's own code page. Empty when it cannot be read.
+function Read-ProgramText([string]$Path) {
+    $bytes = New-Object byte[] 0
+    try {
+        $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete')
+        try {
+            $memory = New-Object IO.MemoryStream
+            $stream.CopyTo($memory)
+            $bytes = $memory.ToArray()
+        }
+        finally { $stream.Dispose() }
+    }
+    catch { return '' }
+    if ($bytes.Length -eq 0) { return '' }
+    # UTF-16 without its mark: every second byte of plain text is zero.
+    $utf16 = $bytes.Length -ge 2 -and (($bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) -or ($bytes[0] -ne 0 -and $bytes[1] -eq 0))
+    if ($utf16) { $text = [Text.Encoding]::Unicode.GetString($bytes, 0, $bytes.Length - $bytes.Length % 2) }
+    else {
+        try { $text = (New-Object Text.UTF8Encoding($false, $true)).GetString($bytes) } catch { $text = [Text.Encoding]::Default.GetString($bytes) }
+    }
+    return $text.TrimStart([char]0xFEFF).Replace("$([char]0)", '')
+}
+
 # Runs an installer and waits for it: what it writes, as it comes, and a line every minute. Returns its exit code.
 function Invoke-Installer([string]$FilePath, [string]$Arguments, [string]$Activity, [string]$LogFolder) {
     $ProgressPreference = 'Continue'
@@ -366,18 +390,20 @@ function Invoke-Installer([string]$FilePath, [string]$Arguments, [string]$Activi
     $shownLines = 0
     $minutes = 0
     while (-not $process.WaitForExit(5000)) {
-        $lines = @(Get-Content -LiteralPath $output -ErrorAction SilentlyContinue)
-        for ($i = $shownLines; $i -lt $lines.Count; $i++) { if ("$($lines[$i])".Trim()) { Write-Host "    $($lines[$i])" } }
-        $shownLines = $lines.Count
+        # The last line may still be being written: it is shown once complete.
+        $lines = @((Read-ProgramText $output) -split '\r?\n')
+        for ($i = $shownLines; $i -lt $lines.Count - 1; $i++) { if ("$($lines[$i])".Trim()) { Write-Host "    $($lines[$i])" } }
+        $shownLines = [Math]::Max($shownLines, $lines.Count - 1)
         Write-Progress -Activity $Activity -Status "$(Format-Elapsed $start) elapsed"
-        if ([int]((Get-Date) - $start).TotalMinutes -gt $minutes) {
-            $minutes = [int]((Get-Date) - $start).TotalMinutes
+        $elapsed = [int][Math]::Floor(((Get-Date) - $start).TotalMinutes)
+        if ($elapsed -gt $minutes) {
+            $minutes = $elapsed
             Write-Info "$Activity`: still running ($(Format-Elapsed $start))."
         }
     }
     $process.WaitForExit()
     foreach ($file in $output, $errorOutput) {
-        $lines = @(Get-Content -LiteralPath $file -ErrorAction SilentlyContinue)
+        $lines = @((Read-ProgramText $file) -split '\r?\n')
         $from = if ($file -eq $output) { $shownLines } else { 0 }
         for ($i = $from; $i -lt $lines.Count; $i++) { if ("$($lines[$i])".Trim()) { Write-Host "    $($lines[$i])" } }
         Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
@@ -388,14 +414,27 @@ function Invoke-Installer([string]$FilePath, [string]$Arguments, [string]$Activi
 }
 
 # The result file of Veeam's silent setup (UnattendedInstallationResult_*.xml), written after $Since: its error code
-# and message, whatever their element or attribute names.
+# and message. Veeam writes one <event id="103" title="..."><description>...</description></event> for each problem;
+# without events, the code and message are looked for whatever their element or attribute names.
 function Read-SetupResult([string[]]$Folders, [datetime]$Since) {
     $file = @($Folders | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | ForEach-Object { Get-ChildItem -LiteralPath $_ -Filter 'UnattendedInstallationResult_*.xml' -File -ErrorAction SilentlyContinue } |
         Where-Object { $_.LastWriteTime -ge $Since.AddMinutes(-1) } | Sort-Object -Property LastWriteTime -Descending | Select-Object -First 1)
     if (-not $file) { return $null }
     $result = [pscustomobject]@{ Path = $file[0].FullName; Code = $null; Message = '' }
     try {
-        $xml = [xml](Get-Content -LiteralPath $file[0].FullName -Raw)
+        $xml = [xml](Read-ProgramText $file[0].FullName)
+        $events = @($xml.SelectNodes("//*[local-name()='event'][@id]") | ForEach-Object {
+                $title = $_.GetAttribute('title').Trim()
+                $description = "$(@($_.ChildNodes | Where-Object { $_.LocalName -eq 'description' } | ForEach-Object { $_.InnerText.Trim() }) -join ' ')".Trim()
+                [pscustomobject]@{ Id = $_.GetAttribute('id').Trim(); Text = (@($title, $description) | Where-Object { $_ } | Select-Object -Unique) -join ' ' }
+            })
+        if ($events.Count -gt 0) {
+            # The error first: 0, 1 and 12 to 14 are not failures.
+            $main = @(@($events | Where-Object { $_.Id -match '^\d+$' -and [int]$_.Id -notin 0, 1, 12, 13, 14 }) + $events | Select-Object -First 1)[0]
+            if ($main.Id -match '^-?\d+$') { $result.Code = [int]$main.Id }
+            $result.Message = @($events | Where-Object { $_.Text } | ForEach-Object { $_.Text }) -join "`n"
+            return $result
+        }
         $items = @($xml.SelectNodes('//*') | ForEach-Object { $_; $_.Attributes })
         foreach ($item in $items) {
             if (-not $item) { continue }
@@ -406,7 +445,7 @@ function Read-SetupResult([string[]]$Folders, [datetime]$Since) {
         }
     }
     catch {
-        $result.Message = "$(Get-Content -LiteralPath $file[0].FullName -Raw -ErrorAction SilentlyContinue)".Trim()
+        $result.Message = (Read-ProgramText $file[0].FullName).Trim()
     }
     return $result
 }
@@ -694,12 +733,14 @@ function Invoke-VeeamUpdate([string]$LogFolder, [string]$Stamp) {
             if ($result) {
                 $meaning = if ($null -ne $resultCode -and $script:SetupErrors.ContainsKey($resultCode)) { $script:SetupErrors[$resultCode] } else { $result.Message }
                 Write-Info "Setup result$(if ($null -ne $resultCode) { " $resultCode" }): $meaning ($($result.Path))"
+                if ($result.Message -and $result.Message -ne $meaning) {
+                    foreach ($line in ($result.Message -split '\r?\n')) { if ($line.Trim()) { Write-Warn "Veeam says: $($line.Trim())" } }
+                }
             }
             if ($code -in 3010, 3011 -or $resultCode -in 12, 13, 14) { $needsRestart = $true }
             if ($code -notin 0, 3010, 3011 -or ($null -ne $resultCode -and $resultCode -notin 0, 1, 12, 13, 14)) {
                 $setupFailed = $true
-                $meaning = if ($script:SetupErrors.ContainsKey($code)) { ": $($script:SetupErrors[$code])" } else { '' }
-                Write-Warn "Veeam's setup failed (exit code $code$meaning). Its logs: $LogFolder and $(Join-Path $env:ProgramData 'Veeam\Setup\Temp')"
+                Write-Warn "Veeam's setup failed (exit code $code$(if (-not $result) { ', and it wrote no result file' })). Its logs: $LogFolder and $(Join-Path $env:ProgramData 'Veeam\Setup\Temp')"
             }
         }
         finally {
@@ -728,6 +769,9 @@ function Invoke-VeeamUpdate([string]$LogFolder, [string]$Stamp) {
     }
     else {
         Write-Warn "Veeam Backup & Replication is still $after$(if ($target) { ", not $($target.Version)" }): the installation did not complete. Logs: $LogFolder"
+    }
+    if ($exitCode -ne 0 -and -not $given -and (Test-Path -LiteralPath $file -PathType Leaf)) {
+        Write-Info "The download is kept, and the next run uses it: $file"
     }
     if ($needsRestart -or @(Get-PendingRestart).Count -gt 0) {
         Write-Warn 'Restart the server to finish the installation (this script never restarts it).'
