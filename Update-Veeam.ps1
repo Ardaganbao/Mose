@@ -379,7 +379,7 @@ $script:SetupErrors = @{
     11 = 'Unable to start the setup program, because machine reboot is pending: restart the server, then run this again.'
     12 = 'Reboot is required to finalize prerequisites installation.'; 13 = 'Reboot is required to finalize the product installation.'
     14 = 'Logoff is required to finalize the product installation.'; 101 = 'Failed to start the installer.'
-    102 = 'Invalid answer file provided.'; 103 = 'Invalid launch conditions (an upgrade path or a system Veeam does not support: see the release notes).'
+    102 = 'Invalid answer file provided.'; 103 = 'Invalid launch conditions: something on this server stops the setup (running jobs, the account, an unsupported system or upgrade path...).'
     104 = 'Failed to initialize setup properties.'
     105 = 'Failed to validate setup properties (the Veeam Backup Service account password, or the SQL Server password with SQL authentication: run the setup wizard).'
     106 = 'System configuration check detected some issues (see the setup log).'; 107 = 'Failed to install prerequisites.'
