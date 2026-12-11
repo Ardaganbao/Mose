@@ -23,9 +23,9 @@ param (
 # Veeam Backup & Replication report over its REST API (Veeam 11 or later, HTTPS port 9419). Unlike
 # VeeamReport.ps1, it needs no Veeam console, no PowerShell remoting and no administrator rights on
 # the Veeam server: only a Veeam account with a role. Same sections as VeeamReport.ps1, with the
-# repositories' free space added. Only SureBackup, which Veeam 13's REST API does not give, is read
-# through VeeamReport.ps1: with the Veeam console of this computer, else on the Veeam server over
-# PowerShell remoting.
+# repositories' free space added. Only SureBackup is read through VeeamReport.ps1 when the REST API
+# falls short (Veeam 13 gives no SureBackup run, 13.2 gives runs but not each VM's result): with the
+# Veeam console of this computer, else on the Veeam server over PowerShell remoting.
 
 $ErrorActionPreference = 'Stop'
 $progressActivity = "Veeam report: $Server"
@@ -1069,6 +1069,10 @@ function Format-BackupCopyJob {
     return $text
 }
 
+# SureBackup VMs the REST API gave without a result (Veeam 13.2 gives SureBackup runs, but their VMs
+# with neither result nor state): the section is then read through VeeamReport.ps1 too.
+$script:SureBackupTasksWithoutResult = 0
+
 # A SureBackup job: its last session and the verification of each VM. Without the job (not listed
 # by every Veeam version), only its session.
 function Format-SureBackupSession {
@@ -1096,9 +1100,45 @@ function Format-SureBackupSession {
     $text += "| VM | Status |`n"
     $text += "|---|---|`n"
     foreach ($task in $tasks) {
-        $text += "| $($task.name) | $(Get-VeeamResult $task) |`n"
+        $taskResult = Get-VeeamResult $task
+        if ([string]::IsNullOrWhiteSpace($taskResult) -or $taskResult -eq 'None') {
+            $script:SureBackupTasksWithoutResult++
+            $taskResult = 'No result from the Veeam API'
+        }
+        $text += "| $($task.name) | $taskResult |`n"
     }
     return $text
+}
+
+# The SureBackup section read through VeeamReport.ps1 and the Veeam PowerShell module: with the Veeam
+# console of this computer when it is installed, else on the Veeam server over PowerShell remoting,
+# with the same login. Gives Where (how it was read) and either Text (the section, without its
+# heading) or Error.
+function Read-SureBackupThroughConsole {
+    param(
+        [string]$ScriptPath
+    )
+
+    $parameters = @{ Server = $Server; SureBackupOnly = $true; NoOpen = $true; OutputPath = '' }
+    if (Test-VeeamConsoleHere) {
+        $parameters.Credential = $Credential
+        $where = 'the Veeam console on this computer'
+    }
+    else {
+        $parameters.RunOnVbrServer = $true
+        $parameters.RemotingCredential = $Credential
+        $where = "PowerShell remoting on the Veeam server $Server"
+    }
+    Write-VeeamReportProgress -Status "SureBackup through $where" -PercentComplete 92
+    try {
+        $lines = @(& $ScriptPath @parameters | Where-Object { $_ -is [string] })
+        $text = ($lines -join "`n") -replace '^\s*### SureBackup verification\s*', ''
+        return [pscustomobject]@{ Where = $where; Text = $text; Error = $null }
+    }
+    catch {
+        Write-Warning "SureBackup could not be read through $($where): $($_.Exception.Message)"
+        return [pscustomobject]@{ Where = $where; Text = $null; Error = $_.Exception.Message }
+    }
 }
 
 # The Veeam PowerShell module of the Veeam console, when it is installed on this computer.
@@ -1362,6 +1402,9 @@ try {
     }
 
     $Body += "`n### SureBackup verification`n"
+    $sureBackupBody = ''
+    $consoleReport = Join-Path $PSScriptRoot 'VeeamReport.ps1'
+    $consoleTried = $false
     if ($sureBackupJobs.Count -eq 0) {
         # Not listed with the jobs by every Veeam version: the newest SureBackup session of each job,
         # from the last 31 days, else asked for by type over 400 days.
@@ -1376,33 +1419,20 @@ try {
                 $found = [pscustomobject]@{ Known = $false; Sessions = @() }
             }
             $sureBackupSessions = [object[]]$found.Sessions
-            $consoleReport = Join-Path $PSScriptRoot 'VeeamReport.ps1'
             if ($sureBackupSessions.Count -eq 0 -and (Test-Path -LiteralPath $consoleReport -PathType Leaf)) {
-                # Veeam 13 gives no SureBackup run through its REST API, even by type: they are read
-                # through the Veeam PowerShell module, of the Veeam console when it is installed on this
-                # computer, else on the Veeam server over PowerShell remoting, with the same login.
-                $consoleParameters = @{ Server = $Server; SureBackupOnly = $true; NoOpen = $true; OutputPath = '' }
-                if (Test-VeeamConsoleHere) {
-                    $consoleParameters.Credential = $Credential
-                    $where = 'the Veeam console on this computer'
+                # Veeam 13 before 13.2 gives no SureBackup run through its REST API, even by type:
+                # they are read through the Veeam PowerShell module.
+                $consoleTried = $true
+                $console = Read-SureBackupThroughConsole $consoleReport
+                if ($null -ne $console.Text) {
+                    $sureBackupBody += $console.Text + "`n"
                 }
                 else {
-                    $consoleParameters.RunOnVbrServer = $true
-                    $consoleParameters.RemotingCredential = $Credential
-                    $where = "PowerShell remoting on the Veeam server $Server"
-                }
-                Write-VeeamReportProgress -Status "SureBackup through $where" -PercentComplete 92
-                try {
-                    $lines = @(& $consoleReport @consoleParameters | Where-Object { $_ -is [string] })
-                    $Body += (($lines -join "`n") -replace '^\s*### SureBackup verification\s*', '') + "`n"
-                }
-                catch {
-                    $Body += ":warning: Veeam's REST API gives no SureBackup run (Veeam 13), and SureBackup could not be read through $($where): $($_.Exception.Message)`n"
-                    Write-Warning "SureBackup could not be read through $($where): $($_.Exception.Message)"
+                    $sureBackupBody += ":warning: Veeam's REST API gives no SureBackup run (Veeam 13), and SureBackup could not be read through $($console.Where): $($console.Error)`n"
                 }
             }
             elseif ($sureBackupSessions.Count -eq 0) {
-                $Body += ":warning: Veeam's REST API gave no SureBackup run (Veeam $(if ($version) { $version } else { 'version unknown' }); Veeam 13 gives none through it, even when they ran), and VeeamReport.ps1, which reads them through the Veeam PowerShell module, is missing: run .\Start.ps1 -UpdateOnly.`n"
+                $sureBackupBody += ":warning: Veeam's REST API gave no SureBackup run (Veeam $(if ($version) { $version } else { 'version unknown' }); Veeam 13 gives none through it, even when they ran), and VeeamReport.ps1, which reads them through the Veeam PowerShell module, is missing: run .\Start.ps1 -UpdateOnly.`n"
                 $sessionTypes = @(Get-RecentSessions | ForEach-Object { "$(Get-VeeamValue $_ 'sessionType')" } | Sort-Object -Unique) -join ', '
                 Write-Warning "No SureBackup session from the REST API, and VeeamReport.ps1 is missing (session types of the last 31 days: $sessionTypes)."
             }
@@ -1410,10 +1440,10 @@ try {
         foreach ($group in @($sureBackupSessions | Group-Object -Property { "$($_.name)" } | Sort-Object -Property Name)) {
             Write-VeeamReportProgress -Status "SureBackup sessions: $($group.Name)" -PercentComplete 90
             try {
-                $Body += Format-SureBackupSession -Name $group.Name -Session (Get-NewestSession $group.Group)
+                $sureBackupBody += Format-SureBackupSession -Name $group.Name -Session (Get-NewestSession $group.Group)
             }
             catch {
-                $Body += "`n#### $($group.Name)`nCollection failed for this SureBackup job: $($_.Exception.Message)`n"
+                $sureBackupBody += "`n#### $($group.Name)`nCollection failed for this SureBackup job: $($_.Exception.Message)`n"
             }
         }
     }
@@ -1421,12 +1451,32 @@ try {
         $done++
         Write-VeeamReportProgress -Status "SureBackup jobs: $($job.name)" -PercentComplete (5 + 85 * $done / $count)
         try {
-            $Body += Format-SureBackupJob $job
+            $sureBackupBody += Format-SureBackupJob $job
         }
         catch {
-            $Body += "`n#### $($job.name)`nCollection failed for this job: $($_.Exception.Message)`n"
+            $sureBackupBody += "`n#### $($job.name)`nCollection failed for this job: $($_.Exception.Message)`n"
         }
     }
+    # Veeam 13.2 gives SureBackup runs through its REST API, but their VMs without a result. The
+    # Veeam PowerShell module gives each VM's status, the virtual lab and the linked jobs: its section
+    # replaces the API's when it has a run. Otherwise the API's stays, with the reason.
+    if ($script:SureBackupTasksWithoutResult -gt 0 -and -not $consoleTried -and (Test-Path -LiteralPath $consoleReport -PathType Leaf)) {
+        $console = Read-SureBackupThroughConsole $consoleReport
+        if ("$($console.Text)" -match '\| Last run \| Result \| State \| Duration \|') {
+            $sureBackupBody = $console.Text + "`n"
+        }
+        else {
+            $reason = if ($console.Error) {
+                $console.Error
+            }
+            else {
+                $firstLine = @("$($console.Text)" -split "`n" | Where-Object { $_.Trim() -and $_ -notmatch '^#' } | Select-Object -First 1)
+                if ($firstLine.Count -gt 0) { $firstLine[0].Trim() } else { 'it gave no SureBackup run' }
+            }
+            $sureBackupBody += "`n:warning: Veeam's REST API gives no result for $($script:SureBackupTasksWithoutResult) SureBackup VM(s) above, and SureBackup could not be read through $($console.Where): $reason`n"
+        }
+    }
+    $Body += $sureBackupBody
 
     Write-VeeamReportProgress -Status 'Collecting repositories' -PercentComplete 95
     try {

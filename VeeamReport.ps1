@@ -18,7 +18,7 @@ param (
     [Parameter(HelpMessage = 'Veeam account for connecting to the Veeam server through the Veeam console installed on this computer.')]
     [System.Management.Automation.PSCredential]$Credential,
 
-    [Parameter(HelpMessage = 'Only the SureBackup verification section (used by VeeamRestReport.ps1, whose REST API does not give SureBackup).')]
+    [Parameter(HelpMessage = 'Only the SureBackup verification section (used by VeeamRestReport.ps1, whose REST API gives no SureBackup run or no result per VM).')]
     [switch]$SureBackupOnly,
 
     # Set for the PowerShell 7 relaunch, whose output comes back as text: the first process writes the version for Report.ps1.
