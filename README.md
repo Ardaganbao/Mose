@@ -79,7 +79,7 @@ The first part turns on TLS 1.2, which GitHub requires and Windows PowerShell 5.
 - **Kept:** `Start.ps1`, the reports (`.md`, `.rtf`), the debug logs, the audits, the Keeper exports, the tools' own logs (`C:\ProgramData\WU-Force-Online`, `C:\ProgramData\MOSE\Update-Veeam`), and any file MOSE does not use: only the names above are deleted.
 - **Not touched:** the client's configuration and passwords, which are in this Windows user's vault, not in the folder, and the PowerShell modules installed for the reports. So the next `.\Start.ps1` downloads the scripts again and runs as before.
 
-With `-Gui`, it waits for the scripts started from the Script Manager to end. It deletes nothing in a git clone, and doesn't go with `-UpdateOnly`. It ends by listing what is left in the folder.
+With `-Gui`, it waits for the scripts started from the Script Manager to end: `-Gui -AutoClean` opens the Script Manager and cleans when it is closed. `-Gui` only opens the window, so it doesn't go with a run (`-DebugLog`, `-DryRun`, `-Only`, `-Choose`, `-Configure`, a tool): Start.ps1 says so before downloading anything; in the Script Manager, **Report with debug log** runs that report. It deletes nothing in a git clone, and doesn't go with `-UpdateOnly`. It ends by listing what is left in the folder.
 
 You can also copy `Start.ps1` alone into any folder and run it: the first run there downloads every file.
 

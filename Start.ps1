@@ -259,6 +259,14 @@ if ($OutRTF -and ($Gui -or $Keeper -or $Skills -or $Audit -or $ForceOnlineWU -or
     $with = @('Gui', 'Keeper', 'Skills', 'Audit', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'InstallWinget', 'UpdateVeeam', 'VeeamAvExclusions', 'UpdateOnly', 'Configure' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" }) -join ', '
     throw "-OutRTF goes with the report (alone, or with -DryRun, -DebugLog, -Only, -Choose or -MultiClientMode), not with $with."
 }
+# -Gui opens a window: the Script Manager, or with -Keeper or -Audit their own. With another run, one of the two was
+# left out without a word (-DebugLog -Gui ran the report, no window): said instead, before anything is downloaded.
+if ($Gui -and -not ($Keeper -or $Audit)) {
+    $with = @('Configure', 'DryRun', 'DebugLog', 'Only', 'Choose', 'Skills', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'InstallWinget', 'UpdateVeeam', 'VeeamAvExclusions', 'UpdateOnly' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" })
+    if ($with.Count -gt 0) {
+        throw "-Gui and $($with -join ', ') don't go together: -Gui only opens the Script Manager (Report with debug log, Sample report, Configure client and the tools are there), the other runs without it. Give one of them; -AutoClean goes with either."
+    }
+}
 
 # GitHub requires TLS 1.2; Windows PowerShell 5.1 may not enable it by default. SystemDefault (0, the
 # versions Windows allows, TLS 1.3 included) is kept: adding TLS 1.2 to it would turn the others off,
