@@ -641,7 +641,8 @@ function Format-UpgradeSize($Bytes) {
 function Get-DownloadBytes {
     try {
         $files = @{}
-        foreach ($item in @(Get-DeliveryOptimizationStatus -ErrorAction Stop)) {
+        # Without a job, it warns "No active Delivery Optimization download or upload jobs" each time: not shown.
+        foreach ($item in @(Get-DeliveryOptimizationStatus -ErrorAction Stop -WarningAction SilentlyContinue)) {
             if ("$($item.PredefinedCallerApplication)" -and "$($item.PredefinedCallerApplication)" -notmatch '^WU') { continue }
             $files["$($item.FileId)"] = [double]$item.TotalBytesDownloaded
         }
@@ -658,10 +659,72 @@ function Get-NetworkBytes {
     catch { return $null }
 }
 
+# Whether this computer opens a TCP connection to a server, within 3 seconds.
+function Test-TcpPort([string]$HostName, [int]$Port) {
+    $client = New-Object System.Net.Sockets.TcpClient
+    try {
+        $wait = $client.BeginConnect($HostName, $Port, $null, $null)
+        if (-not $wait.AsyncWaitHandle.WaitOne(3000)) { return $false }
+        $client.EndConnect($wait)
+        return $true
+    }
+    catch { return $false }
+    finally { $client.Close() }
+}
+
+# The proxy of Windows Update: WinHTTP's (netsh winhttp show proxy), not the browser's. Empty when it goes direct.
+function Get-UpdateProxy {
+    try {
+        $settings = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Connections' -Name WinHttpSettings -ErrorAction Stop).WinHttpSettings
+        # Flags at 8 (1: direct, 2: a proxy), then the length of the proxy at 12 and the proxy itself.
+        if ($settings.Length -lt 16 -or ([BitConverter]::ToInt32($settings, 8) -band 2) -eq 0) { return '' }
+        $length = [BitConverter]::ToInt32($settings, 12)
+        if ($length -le 0 -or 16 + $length -gt $settings.Length) { return '' }
+        return [Text.Encoding]::ASCII.GetString($settings, 16, $length)
+    }
+    catch { return '' }
+}
+
 # Why Windows Update may download nothing: on battery (it does not download a new version of Windows then), or a
-# metered connection.
-function Get-DownloadBlockers {
+# metered connection. -Network, when nothing came: a service it downloads with turned off, its proxy, or the servers
+# it downloads from not reachable (a firewall that lets the search through over HTTPS can still stop the downloads,
+# which also use HTTP, port 80, and other servers): Microsoft's, or the WSUS server this computer is set to.
+function Get-DownloadBlockers([switch]$Network) {
     $blockers = @()
+    if ($Network) {
+        foreach ($name in 'wuauserv', 'BITS', 'DoSvc') {
+            $service = Get-Service -Name $name -ErrorAction SilentlyContinue
+            if ($service -and "$($service.StartType)" -eq 'Disabled') {
+                $blockers += "the service $($service.DisplayName) ($name) is disabled, and Windows Update downloads with it"
+            }
+        }
+        $proxy = Get-UpdateProxy
+        if ($proxy) {
+            $blockers += "Windows Update goes through the WinHTTP proxy $proxy (netsh winhttp show proxy): check that it lets its downloads through, or set -ResetProxy `$true when this computer reaches the Internet without it"
+        }
+        else {
+            $targets = @('dl.delivery.mp.microsoft.com:80', 'download.windowsupdate.com:80', 'dl.delivery.mp.microsoft.com:443')
+            $wsus = ''
+            try {
+                $policy = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' -ErrorAction Stop
+                $au = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' -ErrorAction Stop
+                if ([int]$au.UseWUServer -eq 1 -and "$($policy.WUServer)") {
+                    $uri = [Uri]"$($policy.WUServer)"
+                    $wsus = $uri.Host
+                    $targets = @("$($uri.Host):$($uri.Port)")
+                }
+            }
+            catch { }
+            $closed = @(foreach ($target in $targets) {
+                    $parts = $target -split ':'
+                    if (-not (Test-TcpPort $parts[0] ([int]$parts[1]))) { $target }
+                })
+            if ($closed.Count -gt 0) {
+                $where = if ($wsus) { "its WSUS server ($($closed -join ', '))" } else { "$($closed -join ', '), where Windows Update downloads from" }
+                $blockers += "this computer can't reach ${where}: open it in the firewall"
+            }
+        }
+    }
     try {
         if (@(Get-CimInstance -ClassName Win32_Battery -ErrorAction Stop | Where-Object { $_.BatteryStatus -in 1, 4, 5 }).Count -gt 0) {
             $blockers += 'the computer is on battery: plug it in'
@@ -758,8 +821,8 @@ function Wait-UpdateJob($Job, [string]$Activity, [string]$Kind) {
             $sampled = $now
             if (-not $warned -and $elapsed.TotalMinutes -ge 5 -and $received -lt 1MB -and ($null -eq $netStart -or $netReceived / $elapsed.TotalSeconds -lt 50KB)) {
                 $warned = $true
-                $why = @(Get-DownloadBlockers)
-                Write-Warn "Nothing received in 5 minutes: $(if ($why) { $why -join '; ' } else { 'check that Windows Update reaches the Internet (proxy, firewall), and what Settings > Windows Update says' })."
+                $why = @(Get-DownloadBlockers -Network)
+                Write-Warn "Nothing received in 5 minutes: $(if ($why) { $why -join '; ' } else { 'the services, the proxy and the download servers look fine: look at what Settings > Windows Update says, and the WindowsUpdateClient and Bits-Client event logs' })."
             }
         }
         if ($Kind -eq 'Download') {

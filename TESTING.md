@@ -92,6 +92,7 @@ The tools' options window was tested on 2026-12-15 with the real `Manager.ps1` a
 
 - [ ] The one-liner with `-DebugLog -AutoClean` on a client's server: the report and its debug log left with `Start.ps1`, and the next `.\Start.ps1` runs the report without asking for the configuration again.
 - [ ] `Force-Online-WU.ps1` after a reset on a computer that got 0x80244010: it searches again by itself and finds the updates.
+- [ ] A download that gets nothing (a server whose firewall stops the download servers): after 5 minutes, the cause named (a server not reachable, the proxy or a disabled service), and no "No active Delivery Optimization download or upload jobs" lines. Tested on 2026-12-15 on one computer (the servers reached) and with a proxy, a WSUS server and a disabled service stood in (9 checks).
 
 ## To do
 
