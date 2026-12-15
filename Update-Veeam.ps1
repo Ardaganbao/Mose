@@ -56,7 +56,7 @@
     Asks nothing: installs the newest build of the major version installed (or -TargetVersion) when every check
     passes and the configuration backup succeeded (unless -SkipConfigurationBackup). It stops instead when Veeam jobs
     are running, Windows waits for a restart, or Enterprise Manager is on this server, unless -Force. For the Script
-    Manager's "Update-Veeam.ps1 -Silent", a remote session or a scheduled task under an administrator's account.
+    Manager's Silent tick box, a remote session or a scheduled task under an administrator's account.
 
 .NOTES
     Run as Administrator on the Veeam backup server.

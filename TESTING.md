@@ -77,7 +77,14 @@ What no test on one computer can show. Tick each item, note what went wrong in t
 - [ ] The exclusions added to Defender (`Get-MpPreference`), and kept by a Defender with tamper protection; the patterns (`C:\Users\*\AppData\Local\Veeam\Backup`, `...\VeeamForeignSessionContext*\`) shown as added.
 - [ ] `-ManagedServers` from the backup server: its Windows proxies and repositories found (`Get-VBRServer -Type Windows`) and set over WinRM, each with its repository folders.
 - [ ] A server with ESET, Sophos or SentinelOne: named, and its list file right for that console.
-- [ ] The Script Manager: **Silent tools** ticked runs a tool with `-Silent`, unticked without.
+
+## Script Manager
+
+The tools' options window was tested on 2026-12-15 with the real `Manager.ps1` and the real tools, each window opened off-screen, its fields set and its **Run** button clicked (42 checks): every tool's window opens; the options read from each `param()` and its help; a switch, a yes/no (`-DeepReset` at No gives `-DeepReset:$false`), a number (refused when it is not one), a text with a quote, a list; a credential not settable; **Other**; a list entry's options preset (`Update-Veeam.ps1 -Diagnose`); **Silent tools**; Cancel; a report still run without a window. The options it gave were bound by a copy of each tool's `param()`. The way tools are run was tested on a tool that keeps its own transcript: each `Write-Host` line and each error once in that transcript (they were twice), the same lines in the Script Manager's output as before, and its window in its colors (✓ and é included). What only use shows:
+
+- [ ] The options window on a real screen and its scaling: readable, and it scrolls when a tool has many options.
+- [ ] `Force-Online-WU.ps1` with **-DeepReset** at No: it updates without resetting the cache (no new `SoftwareDistribution.bak_*` folder).
+- [ ] A tool's own log after a run from the Script Manager (`C:\ProgramData\WU-Force-Online\`, `C:\ProgramData\MOSE\Update-Veeam\`): each line once; its window in colors while it runs.
 
 ## To do
 

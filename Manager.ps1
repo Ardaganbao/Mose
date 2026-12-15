@@ -138,6 +138,53 @@ function Add-Job {
     Start-NextJob
 }
 
+# Put before each script run here. A script that keeps its own transcript has its Write-Host lines and its errors
+# written there as it writes them; shown again through the console host, they were written there a second time. So
+# its window gets them from the console itself (in their colors), and the file this window shows gets them as before.
+$script:RunnerHelpers = @'
+$script:MoseNoNative = $false
+function Write-MoseConsole([string]$Text, $Foreground, $Background) {
+    $colors = $null
+    try {
+        $colors = [Console]::ForegroundColor, [Console]::BackgroundColor
+        if ($null -ne $Foreground) { [Console]::ForegroundColor = $Foreground }
+        if ($null -ne $Background) { [Console]::BackgroundColor = $Background }
+        $written = 0
+        if (-not $script:MoseNoNative -and -not ('Mose.NativeConsole' -as [type])) {
+            try {
+                Add-Type -Namespace Mose -Name NativeConsole -MemberDefinition ('[DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int handle);' +
+                    '[DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern bool WriteConsoleW(IntPtr console, string text, int length, out int written, IntPtr reserved);')
+            }
+            catch { $script:MoseNoNative = $true }
+        }
+        if ($script:MoseNoNative -or -not [Mose.NativeConsole]::WriteConsoleW([Mose.NativeConsole]::GetStdHandle(-11), $Text, $Text.Length, [ref]$written, [IntPtr]::Zero)) {
+            [Console]::Write($Text)
+        }
+    }
+    catch { [Console]::Write($Text) }
+    finally {
+        if ($colors) { try { [Console]::ForegroundColor = $colors[0]; [Console]::BackgroundColor = $colors[1] } catch { } }
+    }
+}
+
+filter Show-MoseRecord {
+    if ($_ -is [System.Management.Automation.InformationRecord] -and $_.Tags -contains 'PSHOST') {
+        $message = $_.MessageData
+        if ($message -is [System.Management.Automation.HostInformationMessage]) {
+            Write-MoseConsole ("$($message.Message)" + $(if ($message.NoNewLine) { '' } else { "`r`n" })) $message.ForegroundColor $message.BackgroundColor
+        }
+        else { Write-MoseConsole "$message`r`n" $null $null }
+    }
+    elseif ($_ -is [System.Management.Automation.ErrorRecord]) {
+        $color = $null
+        try { $color = $Host.PrivateData.ErrorForegroundColor } catch { }
+        if ($null -eq $color) { $color = [ConsoleColor]::Red }
+        Write-MoseConsole ((($_ | Out-String) -replace '\s+$', '') + "`r`n") $color $null
+    }
+    else { $_ }
+}
+'@
+
 function Start-NextJob {
     if ($script:Current -or $script:Queue.Count -eq 0) {
         return
@@ -154,15 +201,16 @@ function Start-NextJob {
     }
 
     # Run in a new PowerShell process; *>&1 | Tee-Object shows every stream, including Write-Host,
-    # in its window and copies it to the file shown here.
+    # in its window and copies it to the file shown here (Show-MoseRecord: see $script:RunnerHelpers).
     $job.OutFile = [System.IO.Path]::GetTempFileName()
     $scriptPath = $job.Path -replace "'", "''"
     $outFile = $job.OutFile -replace "'", "''"
     $title = $job.Label -replace "'", "''"
-    $command = @"
+    $command = $script:RunnerHelpers + @"
+
 `$Host.UI.RawUI.WindowTitle = '$title'
 `$code = 0
-try { & '$scriptPath' $($job.Arguments) *>&1 | Tee-Object -FilePath '$outFile'; if (`$LASTEXITCODE) { `$code = `$LASTEXITCODE } }
+try { & '$scriptPath' $($job.Arguments) *>&1 | Tee-Object -FilePath '$outFile' | Show-MoseRecord; if (`$LASTEXITCODE) { `$code = `$LASTEXITCODE } }
 catch { `$_ *>> '$outFile'; `$code = 1 }
 exit `$code
 "@
@@ -218,7 +266,7 @@ $list.HideSelection = $false
 $list.Dock = "Top"
 $list.Height = 340
 $list.Groups.Add("Scripts", "Reports: run with Start.ps1 when checked") | Out-Null
-$list.Groups.Add("Tools", "Tools: run only when started here (tick Silent tools for -Silent)") | Out-Null
+$list.Groups.Add("Tools", "Tools: run only when started here, after their options window") | Out-Null
 $list.Columns.Add("Script (checked = runs with Start.ps1)", 320) | Out-Null
 $list.Columns.Add("Status", 200) | Out-Null
 $list.Columns.Add("Last run", 180) | Out-Null
@@ -237,24 +285,419 @@ function Add-Button {
     $buttons.Controls.Add($button)
 }
 
-# Whether a script has a -Silent parameter, read from its param() block without running it.
-function Test-SilentParameter {
+# What a tool says it does and its options, read from its help and its param() block without running it. Each option:
+# Name, Kind (Switch, Bool, Choice, Number, List, Text, or Other for what can't be typed, such as a credential),
+# Type, Choices, Default (as written in the script) and Help.
+function Get-ToolOptions {
     param(
         [string]$Path
     )
 
+    $result = [pscustomobject]@{ Synopsis = ""; Options = @() }
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
-        return $false
+        return $result
     }
 
     $tokens = $null
     $errors = $null
     $ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errors)
+    $help = $null
+    try { $help = $ast.GetHelpContent() } catch { }
+    if ($help -and $help.Synopsis) {
+        $result.Synopsis = ($help.Synopsis -replace '\s+', ' ').Trim()
+    }
     if (-not $ast.ParamBlock) {
-        return $false
+        return $result
     }
 
-    return @($ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq "Silent" }).Count -gt 0
+    $numbers = @([int], [long], [double], [decimal], [byte], [int16], [uint16], [uint32], [uint64], [single])
+    $result.Options = @(foreach ($parameter in $ast.ParamBlock.Parameters) {
+        $name = $parameter.Name.VariablePath.UserPath
+        $type = $parameter.StaticType
+        $choices = @()
+        foreach ($attribute in $parameter.Attributes) {
+            if ($attribute -is [System.Management.Automation.Language.AttributeAst] -and $attribute.TypeName.Name -eq "ValidateSet") {
+                $choices = @($attribute.PositionalArguments | ForEach-Object { "$($_.SafeGetValue())" })
+            }
+        }
+
+        $kind = "Other"
+        if ($type -eq [switch]) { $kind = "Switch" }
+        elseif ($type -eq [bool]) { $kind = "Bool" }
+        elseif ($choices.Count -gt 0) { $kind = "Choice" }
+        elseif ($numbers -contains $type) { $kind = "Number" }
+        elseif ($type.IsArray -and ($type.GetElementType() -eq [string] -or $numbers -contains $type.GetElementType())) { $kind = "List" }
+        elseif ($type -eq [string] -or $type -eq [object]) { $kind = "Text" }
+
+        $text = ""
+        if ($help -and $help.Parameters.ContainsKey($name.ToUpperInvariant())) {
+            $text = ($help.Parameters[$name.ToUpperInvariant()] -replace '\s+', ' ').Trim()
+        }
+
+        [pscustomobject]@{
+            Name    = $name
+            Kind    = $kind
+            Type    = $type
+            Choices = $choices
+            Default = $(if ($parameter.DefaultValue) { $parameter.DefaultValue.Extent.Text } else { "" })
+            Help    = $text
+        }
+    })
+
+    return $result
+}
+
+# The options given with a tool's entry in the list (e.g. "Update-Veeam.ps1 -Diagnose"): Values by option name, and
+# Other, the text of those that are not among its options.
+function ConvertFrom-ToolArguments {
+    param(
+        [string]$Arguments,
+        [object[]]$Options
+    )
+
+    $values = @{}
+    $other = @()
+    if ($Arguments.Trim()) {
+        $tokens = $null
+        $errors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseInput("x $Arguments", [ref]$tokens, [ref]$errors)
+        $command = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true)
+        if (-not $command) {
+            return [pscustomobject]@{ Values = $values; Other = $Arguments.Trim() }
+        }
+
+        $elements = @($command.CommandElements | Select-Object -Skip 1)
+        for ($i = 0; $i -lt $elements.Count; $i++) {
+            $element = $elements[$i]
+            $option = $null
+            if ($element -is [System.Management.Automation.Language.CommandParameterAst]) {
+                $option = $Options | Where-Object { $_.Name -eq $element.ParameterName -and $_.Kind -ne "Other" } | Select-Object -First 1
+            }
+            if (-not $option) {
+                $other += $element.Extent.Text
+                continue
+            }
+
+            $valueAst = $null
+            if ($element.Argument) {
+                $valueAst = $element.Argument
+            }
+            elseif ($option.Kind -ne "Switch" -and $i + 1 -lt $elements.Count -and $elements[$i + 1] -isnot [System.Management.Automation.Language.CommandParameterAst]) {
+                $i++
+                $valueAst = $elements[$i]
+            }
+
+            if ($valueAst) {
+                $value = $valueAst.Extent.Text
+                try { $value = $valueAst.SafeGetValue() } catch { }
+                if ($option.Kind -in "Switch", "Bool") {
+                    $values[$option.Name] = [bool]$value
+                }
+                else {
+                    $values[$option.Name] = (@($value) | ForEach-Object { "$_" }) -join ", "
+                }
+            }
+            elseif ($option.Kind -eq "Switch") {
+                $values[$option.Name] = $true
+            }
+            else {
+                $other += $element.Extent.Text
+            }
+        }
+    }
+
+    return [pscustomobject]@{ Values = $values; Other = ($other -join " ") }
+}
+
+# The command-line options for the values chosen: a switch when ticked, a yes/no as -Name:$true or -Name:$false,
+# a text in quotes as it was typed, a list from its commas; then the other options, as they were typed.
+function Join-ToolArguments {
+    param(
+        [object[]]$Options,
+        [hashtable]$Values,
+        [string]$Other
+    )
+
+    $parts = @()
+    foreach ($option in $Options) {
+        if (-not $Values.ContainsKey($option.Name) -or $null -eq $Values[$option.Name]) {
+            continue
+        }
+
+        $value = $Values[$option.Name]
+        if ($option.Kind -eq "Switch") {
+            if ($value) { $parts += "-$($option.Name)" }
+        }
+        elseif ($option.Kind -eq "Bool") {
+            $parts += "-$($option.Name):`$$(([bool]$value).ToString().ToLowerInvariant())"
+        }
+        elseif ($option.Kind -eq "Number") {
+            if ("$value".Trim()) { $parts += "-$($option.Name) $("$value".Trim())" }
+        }
+        elseif ($option.Kind -eq "List") {
+            $items = @("$value" -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+            if ($items.Count -gt 0) {
+                $parts += "-$($option.Name) " + (($items | ForEach-Object { "'" + ($_ -replace "'", "''") + "'" }) -join ",")
+            }
+        }
+        elseif ("$value".Trim()) {
+            $parts += "-$($option.Name) '" + ("$value".Trim() -replace "'", "''") + "'"
+        }
+    }
+    if ($Other -and $Other.Trim()) {
+        $parts += $Other.Trim()
+    }
+
+    return ($parts -join " ")
+}
+
+# The values set in the options window, by option name.
+function Get-ToolDialogValues {
+    $values = @{}
+    foreach ($option in $script:ToolDialog.Options) {
+        if (-not $script:ToolDialog.Inputs.ContainsKey($option.Name)) {
+            continue
+        }
+        $control = $script:ToolDialog.Inputs[$option.Name]
+        if ($option.Kind -eq "Switch") {
+            $values[$option.Name] = $control.Checked
+        }
+        elseif ($option.Kind -eq "Bool") {
+            $values[$option.Name] = @($null, $true, $false)[[Math]::Max(0, $control.SelectedIndex)]
+        }
+        else {
+            $values[$option.Name] = $control.Text
+        }
+    }
+    return $values
+}
+
+function Update-ToolPreview {
+    if (-not $script:ToolDialog) {
+        return
+    }
+    $arguments = Join-ToolArguments -Options $script:ToolDialog.Options -Values (Get-ToolDialogValues) -Other $script:ToolDialog.Other.Text
+    $script:ToolDialog.Preview.Text = "$($script:ToolDialog.File) $arguments".Trim()
+}
+
+# The options window of a tool: what it does, each of its options with its help (preset from its entry in the list,
+# and -Silent when Silent tools is ticked), and the command it runs. Returns the options chosen, or $null.
+function Show-ToolOptions {
+    param(
+        [string]$File,
+        [string]$Path,
+        [string]$Arguments
+    )
+
+    $info = Get-ToolOptions $Path
+    $options = @($info.Options)
+    $preset = ConvertFrom-ToolArguments -Arguments $Arguments -Options $options
+    $hasSilent = @($options | Where-Object { $_.Name -eq "Silent" -and $_.Kind -eq "Switch" }).Count -gt 0
+    if ($silentBox.Checked -and $hasSilent) {
+        $preset.Values["Silent"] = $true
+    }
+
+    $dialog = New-Object System.Windows.Forms.Form
+    $dialog.Text = "Run $File"
+    $dialog.Font = $form.Font
+    $dialog.StartPosition = "CenterParent"
+    $dialog.MinimizeBox = $false
+    $dialog.MaximizeBox = $false
+    $dialog.ShowInTaskbar = $false
+    $dialog.ClientSize = New-Object System.Drawing.Size(700, 300)
+    $dialog.MinimumSize = New-Object System.Drawing.Size(560, 260)
+
+    $layout = New-Object System.Windows.Forms.TableLayoutPanel
+    $layout.Dock = "Fill"
+    $layout.Padding = New-Object System.Windows.Forms.Padding(10)
+    $layout.ColumnCount = 1
+    $layout.RowCount = 4
+    $layout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle("Percent", 100))) | Out-Null
+    foreach ($style in "AutoSize", "Percent", "AutoSize", "AutoSize") {
+        $layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle($style, 100))) | Out-Null
+    }
+    $dialog.Controls.Add($layout)
+
+    $aboutText = if ($info.Synopsis) { $info.Synopsis } else { $File }
+    if ($silentBox.Checked -and -not $hasSilent) {
+        $aboutText += "`r`n`r`n$File has no -Silent: it runs as usual, with its questions."
+    }
+    # Labels show an & as it is (e.g. "Backup & Replication"), not as the underline of a shortcut key.
+    $about = New-Object System.Windows.Forms.Label
+    $about.UseMnemonic = $false
+    $about.Text = $aboutText
+    $about.AutoSize = $true
+    $about.MaximumSize = New-Object System.Drawing.Size(670, 0)
+    $about.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 8)
+    $layout.Controls.Add($about, 0, 0)
+
+    $panel = New-Object System.Windows.Forms.TableLayoutPanel
+    $panel.Dock = "Fill"
+    $panel.AutoScroll = $true
+    $panel.ColumnCount = 2
+    $panel.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle("AutoSize"))) | Out-Null
+    $panel.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle("Percent", 100))) | Out-Null
+    $layout.Controls.Add($panel, 0, 1)
+
+    $script:ToolDialog = @{ File = $File; Options = $options; Inputs = @{}; Other = $null; Preview = $null }
+    $gray = [System.Drawing.SystemColors]::GrayText
+    $helpWidth = 470
+
+    # One row per option: its name (a tick box for a switch), then its field and its help.
+    $rows = @($options) + @([pscustomobject]@{ Name = ""; Kind = "OtherText"; Default = ""; Help = "Other options, typed as in PowerShell, e.g. -WhatIf." })
+    foreach ($option in $rows) {
+        $help = New-Object System.Windows.Forms.Label
+        $help.UseMnemonic = $false
+        $help.AutoSize = $true
+        $help.MaximumSize = New-Object System.Drawing.Size($helpWidth, 0)
+        $help.ForeColor = $gray
+        $help.Margin = New-Object System.Windows.Forms.Padding(3, 0, 3, 8)
+        $help.Text = $option.Help
+        if ($option.Kind -ne "OtherText" -and $option.Default -and $option.Help -notmatch 'default') {
+            $help.Text = ("$($option.Help) Default: $($option.Default).").Trim()
+        }
+
+        $name = $null
+        $field = $null
+        $value = $null
+        if ($preset.Values.ContainsKey("$($option.Name)")) {
+            $value = $preset.Values[$option.Name]
+        }
+
+        switch ($option.Kind) {
+            "Switch" {
+                $name = New-Object System.Windows.Forms.CheckBox
+                $name.Text = "-$($option.Name)"
+                $name.AutoSize = $true
+                $name.Checked = [bool]$value
+                $name.Add_CheckedChanged({ Update-ToolPreview })
+                $script:ToolDialog.Inputs[$option.Name] = $name
+            }
+            "Bool" {
+                $field = New-Object System.Windows.Forms.ComboBox
+                $field.DropDownStyle = "DropDownList"
+                $field.Width = 200
+                $default = if ($option.Default) { " (default: $($option.Default))" } else { "" }
+                $field.Items.AddRange(@("Not given$default", "Yes (`$true)", "No (`$false)"))
+                $field.SelectedIndex = if ($null -eq $value) { 0 } elseif ($value) { 1 } else { 2 }
+                $field.Add_SelectedIndexChanged({ Update-ToolPreview })
+                $script:ToolDialog.Inputs[$option.Name] = $field
+            }
+            "Choice" {
+                $field = New-Object System.Windows.Forms.ComboBox
+                $field.DropDownStyle = "DropDownList"
+                $field.Width = 200
+                $field.Items.Add("") | Out-Null
+                $field.Items.AddRange([object[]]$option.Choices)
+                $field.SelectedIndex = [Math]::Max(0, $field.Items.IndexOf("$value"))
+                $field.Add_SelectedIndexChanged({ Update-ToolPreview })
+                $script:ToolDialog.Inputs[$option.Name] = $field
+            }
+            "OtherText" {
+                $name = New-Object System.Windows.Forms.Label
+                $name.Text = "Other"
+                $field = New-Object System.Windows.Forms.TextBox
+                $field.Width = $helpWidth
+                $field.Text = $preset.Other
+                $field.Add_TextChanged({ Update-ToolPreview })
+                $script:ToolDialog.Other = $field
+            }
+            "Other" {
+                $help.Text = ("$($option.Help) Can't be set here.").Trim()
+            }
+            default {
+                $field = New-Object System.Windows.Forms.TextBox
+                $field.Width = if ($option.Kind -eq "Number") { 100 } else { $helpWidth }
+                if ($null -ne $value) { $field.Text = "$value" }
+                $field.Add_TextChanged({ Update-ToolPreview })
+                $script:ToolDialog.Inputs[$option.Name] = $field
+                if ($option.Kind -eq "List") {
+                    $help.Text = ("$($help.Text) Several: separated by commas.").Trim()
+                }
+            }
+        }
+
+        if (-not $name) {
+            $name = New-Object System.Windows.Forms.Label
+            $name.Text = "-$($option.Name)"
+        }
+        if ($name -is [System.Windows.Forms.Label]) {
+            $name.AutoSize = $true
+            $name.Margin = New-Object System.Windows.Forms.Padding(3, 6, 3, 3)
+            if ($option.Kind -eq "Other") { $name.ForeColor = $gray }
+        }
+
+        $right = New-Object System.Windows.Forms.FlowLayoutPanel
+        $right.FlowDirection = "TopDown"
+        $right.WrapContents = $false
+        $right.AutoSize = $true
+        $right.Margin = New-Object System.Windows.Forms.Padding(0)
+        if ($field) { $right.Controls.Add($field) }
+        if ($help.Text) {
+            if (-not $field) { $help.Margin = New-Object System.Windows.Forms.Padding(3, 4, 3, 8) }
+            $right.Controls.Add($help)
+        }
+
+        $row = $panel.RowCount
+        $panel.RowCount = $row + 1
+        $panel.RowStyles.Add((New-Object System.Windows.Forms.RowStyle("AutoSize"))) | Out-Null
+        $panel.Controls.Add($name, 0, $row)
+        $panel.Controls.Add($right, 1, $row)
+    }
+
+    $preview = New-Object System.Windows.Forms.TextBox
+    $preview.ReadOnly = $true
+    $preview.Dock = "Fill"
+    $preview.Font = New-Object System.Drawing.Font("Consolas", 9)
+    $preview.Margin = New-Object System.Windows.Forms.Padding(0, 8, 0, 4)
+    $script:ToolDialog.Preview = $preview
+    $layout.Controls.Add($preview, 0, 2)
+
+    $bar = New-Object System.Windows.Forms.FlowLayoutPanel
+    $bar.FlowDirection = "RightToLeft"
+    $bar.AutoSize = $true
+    $bar.Dock = "Fill"
+    $cancel = New-Object System.Windows.Forms.Button
+    $cancel.Text = "Cancel"
+    $cancel.AutoSize = $true
+    $cancel.DialogResult = "Cancel"
+    $run = New-Object System.Windows.Forms.Button
+    $run.Text = "&Run on this computer"
+    $run.AutoSize = $true
+    $run.Add_Click({
+        # A number typed wrong would stop the tool at once: said here instead.
+        foreach ($option in $script:ToolDialog.Options) {
+            if ($option.Kind -eq "Number" -and $script:ToolDialog.Inputs.ContainsKey($option.Name)) {
+                $typed = $script:ToolDialog.Inputs[$option.Name].Text.Trim()
+                if ($typed -and $null -eq ($typed -as $option.Type)) {
+                    [System.Windows.Forms.MessageBox]::Show("-$($option.Name) needs a number.", "Script Manager") | Out-Null
+                    return
+                }
+            }
+        }
+        $this.FindForm().DialogResult = "OK"
+    })
+    $bar.Controls.Add($cancel)
+    $bar.Controls.Add($run)
+    $layout.Controls.Add($bar, 0, 3)
+    # Esc cancels; Enter does not run it, as a tool changes this computer.
+    $dialog.CancelButton = $cancel
+
+    Update-ToolPreview
+
+    # As high as its options need, up to most of the screen; scrolled beyond.
+    $wanted = $about.PreferredSize.Height + $panel.PreferredSize.Height + 130
+    $screen = [System.Windows.Forms.Screen]::FromControl($form).WorkingArea.Height
+    $dialog.ClientSize = New-Object System.Drawing.Size(700, [int][Math]::Min([Math]::Max($wanted, 260), $screen * 0.85))
+
+    $answer = $dialog.ShowDialog($form)
+    $chosen = $null
+    if ($answer -eq "OK") {
+        $chosen = Join-ToolArguments -Options $options -Values (Get-ToolDialogValues) -Other $script:ToolDialog.Other.Text
+    }
+    $script:ToolDialog = $null
+    $dialog.Dispose()
+    return $chosen
 }
 
 function Start-ScriptItem {
@@ -271,27 +714,14 @@ function Start-ScriptItem {
     }
     $path = Join-Path $PSScriptRoot $file
 
-    # A tool changes this computer, and a double-click is enough to start it.
-    if ($Item.Tag -eq "Tool") {
-        $note = ""
-        if ($silentBox.Checked) {
-            if ($arguments -match '(^|\s)-Silent\b') {
-                $note = "`r`n`r`nSilent: it asks nothing, it checks and fixes what it can."
-            }
-            elseif (Test-SilentParameter $path) {
-                $arguments = "$arguments -Silent".Trim()
-                $note = "`r`n`r`nSilent: it asks nothing, it checks and fixes what it can."
-            }
-            else {
-                $note = "`r`n`r`n$file has no -Silent: it runs as usual, with its questions."
-            }
-        }
-        $label = "$file $arguments".Trim()
-        $answer = [System.Windows.Forms.MessageBox]::Show("Run $label on this computer now?$note", "Script Manager", "YesNo", "Warning", "Button2")
-        if ($answer -ne "Yes") {
+    # A tool changes this computer, and a double-click is enough to start it: its options window comes first, and
+    # it runs only with its Run button.
+    if ($Item.Tag -eq "Tool" -and (Test-Path -LiteralPath $path -PathType Leaf)) {
+        $chosen = Show-ToolOptions -File $file -Path $path -Arguments $arguments
+        if ($null -eq $chosen) {
             return
         }
-        Add-Job -Label $label -Path $path -Arguments $arguments -Item $Item
+        Add-Job -Label "$file $chosen".Trim() -Path $path -Arguments $chosen -Item $Item
         return
     }
 
@@ -311,14 +741,15 @@ Add-Button "Run all turned on" {
     @($list.CheckedItems) | ForEach-Object { Start-ScriptItem $_ }
 }
 
-# Ticked: a tool started here gets -Silent, when it has it. Unticked each time the window opens.
+# Ticked: the options window of a tool started here has -Silent ticked, when the tool has it. Unticked each time the
+# window opens.
 $silentBox = New-Object System.Windows.Forms.CheckBox
 $silentBox.Text = "Silent tools (-Silent)"
 $silentBox.AutoSize = $true
 $silentBox.Margin = New-Object System.Windows.Forms.Padding(8, 7, 8, 3)
 $buttons.Controls.Add($silentBox)
 $tips = New-Object System.Windows.Forms.ToolTip
-$tips.SetToolTip($silentBox, "Tools started while this is ticked run with -Silent: they ask nothing, they check and fix what they can.")
+$tips.SetToolTip($silentBox, "Tools started while this is ticked have -Silent ticked in their options window: they ask nothing, they check and fix what they can.")
 
 # Opens in its own window, like the reports, to ask for the servers and credentials.
 Add-Button "Configure client" {

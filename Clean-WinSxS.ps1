@@ -21,8 +21,8 @@
 
 .PARAMETER Silent
     Asks nothing: DISM analyzes the store, and the script cleans it only when DISM recommends a cleanup (with
-    /ResetBase, unless -KeepUninstall). For the Script Manager's "Clean-WinSxS.ps1 -Silent", a remote session or a
-    scheduled task.
+    /ResetBase, unless -KeepUninstall). For the Script Manager's Silent tick box, a remote session or a scheduled
+    task.
 
 .NOTES
     Run as Administrator.
