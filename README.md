@@ -65,6 +65,22 @@ It installs to `$HOME\Mose`, downloads every script and opens the Script Manager
 
 The first part turns on TLS 1.2, which GitHub requires and Windows PowerShell 5.1 does not always offer on a server: without it, `irm` fails with "Could not create SSL/TLS secure channel". Start.ps1 turns it on itself for everything after.
 
+`irm ... | iex` takes no parameters. The second form does: any parameter of `Start.ps1` after it runs the installed `Start.ps1` with them, as `.\Start.ps1` would, instead of opening the Script Manager. For example, install, run the report with its debug log, then [clean up](#clean-up-after-a-run):
+
+```powershell
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Ardaganbao/Mose/main/Start.ps1))) -DebugLog -AutoClean
+```
+
+### Clean up after a run
+
+`-AutoClean`, with any run of `Start.ps1` (the report, `-DryRun`, `-DebugLog`, a tool, `-Audit`, `-Gui`...), cleans the folder when the run ends, also when it failed or was stopped with Ctrl+C:
+
+- **Deleted:** what MOSE downloaded or made there to work: every script of `updater.config.json` and the file itself, the settings of the computer (`scripts.local.json`, `modules.local.json`, `keeper.local.json`, `installed-version.txt`), the GitHub token (`github-token.xml`), the Commvault vault password and its log, the Subscriptions exports, `audit-cache` and `skills-upload`; what a stopped run left in the temporary folder; and a Veeam ISO or patch kept in `C:\ProgramData\MOSE\Update-Veeam` after a failed installation (a new run downloads it again).
+- **Kept:** `Start.ps1`, the reports (`.md`, `.rtf`), the debug logs, the audits, the Keeper exports, the tools' own logs (`C:\ProgramData\WU-Force-Online`, `C:\ProgramData\MOSE\Update-Veeam`), and any file MOSE does not use: only the names above are deleted.
+- **Not touched:** the client's configuration and passwords, which are in this Windows user's vault, not in the folder, and the PowerShell modules installed for the reports. So the next `.\Start.ps1` downloads the scripts again and runs as before.
+
+With `-Gui`, it waits for the scripts started from the Script Manager to end. It deletes nothing in a git clone, and doesn't go with `-UpdateOnly`. It ends by listing what is left in the folder.
+
 You can also copy `Start.ps1` alone into any folder and run it: the first run there downloads every file.
 
 ### While the repository is private
@@ -211,12 +227,13 @@ cd $HOME\Mose
 .\Start.ps1 -Audit -Console  # the same in the terminal instead of the window
 .\Start.ps1 -Gui         # update, then open the Script Manager
 .\Manager.ps1            # open the Script Manager without updating
+.\Start.ps1 -DebugLog -AutoClean  # with any of these: when it ends, delete the scripts, keep Start.ps1, the reports and the logs (see Clean up after a run)
 .\Start.ps1 -UpdateOnly  # update only
 .\Start.ps1 -SkipUpdate  # run without checking GitHub
 .\Start.ps1 -Version v1.0.0-rc.1  # update to a tag, branch or commit instead of the latest
 ```
 
-- `-ForceOnlineWU` runs `Force-Online-WU.ps1` and `-ForceWSUSWU` runs `Force-WSUS-Client.ps1`: they reset the Windows Update cache and install the updates at once, without a confirmation. The search, the download and the installation show their progress: a bar with the update it is on, and lines in the Script Manager (each update's title, and each 10%). Add `-DeepReset $false` to keep the cache, e.g. to run again after error 0x80244010; in the Script Manager, set **-DeepReset** to No in the tool's [options window](#add-a-script-to-the-script-manager). Their other parameters (port, SSL, reboot...) are in that window too, or given to the scripts themselves.
+- `-ForceOnlineWU` runs `Force-Online-WU.ps1` and `-ForceWSUSWU` runs `Force-WSUS-Client.ps1`: they reset the Windows Update cache and install the updates at once, without a confirmation. The search, the download and the installation show their progress: a bar with the update it is on, and lines in the Script Manager (each update's title, and each 10%). A search that ends with error 0x80244010 (more round trips to the update server than one search allows, usual just after the cache was reset) is searched again by itself, up to 10 times, each going on where the last stopped. Add `-DeepReset $false` to keep the cache, e.g. to run again after an error; in the Script Manager, set **-DeepReset** to No in the tool's [options window](#add-a-script-to-the-script-manager). Their other parameters (port, SSL, reboot...) are in that window too, or given to the scripts themselves.
 - When the updates need a restart, both ask at the end whether to restart the computer (in 60 seconds). `-ForceReboot` restarts it without asking, `-NoReboot` never restarts it; both go with `-ForceOnlineWU` and `-ForceWSUSWU`.
 - On client Windows (Windows 10, 11 and the later ones), both first ask for the **target version of Windows**; Windows Server and the LTSC editions, which get no new version through Windows Update, skip it: they show the version the computer has, the one a GPO keeps it on (e.g. 21H2), and the versions it can go to with Windows' own Windows 11 check (ready, or not ready and why), the newest it can take proposed. The choice replaces the GPO's target version, and when it is newer than the computer's, the new version is installed from Windows Update at the end, with its progress (a bar, and a line at each 10% in the Script Manager: the download in GB, then the installation), also on a WSUS computer (WSUS only offers a new version of Windows that was approved on it). `K` keeps the version and the policy as they are. `-TargetVersion 'Windows 11 25H2'` (or `22H2`, or `keep`) answers without asking. In a domain, the GPO puts its own target back at its next refresh: change it there too. The versions offered are listed at the start of `Test-UpgradeReadiness.ps1` (`$windowsVersions`), which both scripts load: keep it next to them.
 - When the newest version is **not ready**, both first say what is missing, why Windows 11 needs it, and the solution for this computer (physical, VMware, Hyper-V or another VM), then offer the fixes they can make, each after a confirmation: prepare a TPM that Windows has not, extend C: into free space of its disk, delete old Windows Update backups to free space, convert a legacy BIOS computer's MBR disk to GPT with Microsoft's MBR2GPT (type `CONVERT`; the firmware must then be switched to UEFI before the computer starts again, so it is neither restarted nor upgraded), and have Windows check the computer again (up to 15 minutes). What needs the hypervisor or the firmware setup (a virtual TPM, Secure Boot, memory, a larger disk) or can't be solved (a processor Microsoft does not support, a Hyper-V generation 1 VM, a hold of Microsoft) is explained with its solution. With `-TargetVersion`, they only say it. `Test-UpgradeReadiness.ps1` alone (as administrator, or in the Script Manager's tools) does the same check and fixes without updating; `-Version 25H2` checks another version.

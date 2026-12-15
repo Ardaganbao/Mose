@@ -332,6 +332,8 @@ Foreach ($data in  (Select-String -Path $PathToLicencesFile '.*var subscription 
         $issubscription = "Perpetual"
     }
 } 
+# The page was only needed for the lines above: its temporary copy is deleted.
+Remove-Item -LiteralPath $PathToLicencesFile -Force -ErrorAction SilentlyContinue
 $licence = [PSCustomObject]@{
     "License Key"    = $licences.license
     "Status"         = $statusLicence

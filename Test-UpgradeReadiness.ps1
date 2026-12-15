@@ -784,7 +784,26 @@ function Wait-UpdateJob($Job, [string]$Activity, [string]$Kind) {
 # A search ($Worker: a searcher), download (a downloader) or installation (an installer) run as a job of Windows
 # Update, with its progress. When Windows Update refuses the job, as before, without progress. Stopped (Ctrl+C),
 # the job is stopped too.
+# A search that ends with 0x80244010 (WU_E_PT_EXCEEDED_MAX_SERVER_TRIPS) needed more round trips to the update
+# server than one search allows, as the first one after the Windows Update cache was reset often does: each new
+# search goes on where the last one stopped, so it is searched again, up to 10 times.
 function Invoke-UpdateJob($Worker, [string]$Kind, [string]$Activity, [string]$Criteria) {
+    for ($attempt = 1; ; $attempt++) {
+        try {
+            return Invoke-UpdateJobOnce -Worker $Worker -Kind $Kind -Activity $Activity -Criteria $Criteria
+        }
+        catch {
+            $tooManyTrips = $false
+            for ($exception = $_.Exception; $exception; $exception = $exception.InnerException) {
+                if ($exception.HResult -eq -2145107952 -or "$($exception.Message)" -match '0x80244010') { $tooManyTrips = $true }
+            }
+            if ($Kind -ne 'Search' -or -not $tooManyTrips -or $attempt -ge 10) { throw }
+            Write-Info "Windows Update needs more round trips to its server for this search (0x80244010, usual after a reset of its cache): searching again, attempt $($attempt + 1) of 10."
+        }
+    }
+}
+
+function Invoke-UpdateJobOnce($Worker, [string]$Kind, [string]$Activity, [string]$Criteria) {
     $job = $null
     try {
         $callback = Get-UpdateCallback

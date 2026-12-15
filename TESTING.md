@@ -86,6 +86,13 @@ The tools' options window was tested on 2026-12-15 with the real `Manager.ps1` a
 - [ ] `Force-Online-WU.ps1` with **-DeepReset** at No: it updates without resetting the cache (no new `SoftwareDistribution.bak_*` folder).
 - [ ] A tool's own log after a run from the Script Manager (`C:\ProgramData\WU-Force-Online\`, `C:\ProgramData\MOSE\Update-Veeam\`): each line once; its window in colors while it runs.
 
+## Clean up after a run, and the one-liner's parameters
+
+`Start.ps1 -AutoClean` was tested on 2026-12-15 in a folder laid out as an install (every file of `updater.config.json`, the settings, a token, caches, results and files that are not MOSE's), with the temporary folder and ProgramData redirected (22 checks): `-Gui` waiting for a script the Script Manager started, then only `Start.ps1`, the results and the other files left; the temporary files of a stopped run and a kept Veeam ISO deleted, the Veeam logs kept; a report written by the run kept; a failing run cleaned too; nothing deleted without `-AutoClean` or in a git clone; `-UpdateOnly` refused. The one-liner's parameters were forwarded to the installed `Start.ps1` (its real `param()`): none (the Script Manager), report options, a `[bool]` `$false`, a credential and a list, and its parameters file deleted. The search of Windows Update searched again after 0x80244010 was tested with a stand-in searcher (8 checks: again until it succeeds, at most 10 times, not for another error or a download). What only a real run shows:
+
+- [ ] The one-liner with `-DebugLog -AutoClean` on a client's server: the report and its debug log left with `Start.ps1`, and the next `.\Start.ps1` runs the report without asking for the configuration again.
+- [ ] `Force-Online-WU.ps1` after a reset on a computer that got 0x80244010: it searches again by itself and finds the updates.
+
 ## To do
 
 - Commvault Cloud: how the storage used evolved over one year.

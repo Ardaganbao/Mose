@@ -30,6 +30,13 @@ param(
     [Parameter()]
     [switch]$UpdateOnly,
 
+    # When the run ends, also when it fails: delete what MOSE downloaded or made here to work (its scripts, settings,
+    # GitHub token, caches, temporary files and a Veeam download), and keep Start.ps1 and the results: the reports,
+    # the debug logs, the audits, the exports and the tools' logs. The client's configuration and passwords, in this
+    # Windows user's vault, are kept: the next run of Start.ps1 downloads the scripts again and runs as before.
+    [Parameter()]
+    [switch]$AutoClean,
+
     # Open Manager.ps1 after updating instead of running the scripts; with -Keeper, the Keeper window;
     # with -Audit, the audit window.
     [Parameter()]
@@ -241,6 +248,9 @@ if ($PSBoundParameters.ContainsKey('TargetVersion') -and -not ($ForceOnlineWU -o
 if ($ForceReboot -and $NoReboot) {
     throw "-ForceReboot and -NoReboot don't go together."
 }
+if ($AutoClean -and $UpdateOnly) {
+    throw "-AutoClean and -UpdateOnly don't go together: it would delete the files just downloaded."
+}
 if ($MultiClientMode -and ($Gui -or $Keeper -or $Skills -or $Audit -or $ForceOnlineWU -or $ForceWSUSWU -or $CleanWUBackup -or $RepairWindows -or $CleanWinSxS -or $InstallWinget -or $UpdateVeeam -or $VeeamAvExclusions -or $UpdateOnly)) {
     $with = @('Gui', 'Keeper', 'Skills', 'Audit', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'InstallWinget', 'UpdateVeeam', 'VeeamAvExclusions', 'UpdateOnly' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" }) -join ', '
     throw "-MultiClientMode goes with the report (alone, or with -DryRun, -DebugLog, -Only, -Choose or -OutRTF) and with -Configure, not with $with."
@@ -285,7 +295,25 @@ if (-not $PSCommandPath) {
 
     Invoke-WebRequest -Uri "https://raw.githubusercontent.com/$Owner/$Repository/$Branch/Start.ps1" -OutFile $startPath -UseBasicParsing -Headers $bootstrapHeaders
     Write-Host "Installed to $InstallPath"
-    & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File $startPath -Owner $Owner -Repository $Repository -Branch $Branch -Gui
+
+    # Without parameters (or with -InstallPath only), it opens the Script Manager. With others, e.g.
+    # & ([scriptblock]::Create((irm .../Start.ps1))) -DebugLog -AutoClean, it runs as .\Start.ps1 would with them.
+    # They reach the new process in a file it deletes at once, so a switch, a list or a credential stays what it is.
+    $forward = @{ Owner = $Owner; Repository = $Repository; Branch = $Branch }
+    foreach ($name in @($PSBoundParameters.Keys | Where-Object { $_ -notin 'Owner', 'Repository', 'Branch', 'InstallPath' })) {
+        $value = $PSBoundParameters[$name]
+        if ($value -is [switch]) {
+            $value = $value.IsPresent
+        }
+        $forward[$name] = $value
+    }
+    if ($forward.Count -eq 3) {
+        $forward.Gui = $true
+    }
+    $forwardPath = Join-Path ([System.IO.Path]::GetTempPath()) "MOSE-start-$([guid]::NewGuid().ToString('N')).xml"
+    $forward | Export-Clixml -LiteralPath $forwardPath
+    $command = "`$p = Import-Clixml -LiteralPath '$($forwardPath -replace "'", "''")'; Remove-Item -LiteralPath '$($forwardPath -replace "'", "''")' -Force; & '$($startPath -replace "'", "''")' @p"
+    & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -EncodedCommand ([Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($command)))
     return
 }
 
@@ -521,6 +549,8 @@ elseif (-not $Quiet) {
     Write-Host "  .\Start.ps1 -Audit -Console  The same in the terminal instead of the window" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -Audit -AddSubnet 10.0.20.0/24  The audit's options (see Audit.ps1) work here too" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -Gui         Open the Script Manager to turn reports on/off and run them" -ForegroundColor DarkGray
+    Write-Host "  .\Start.ps1 -AutoClean   With any of these: when it ends, delete the scripts and what they made to work," -ForegroundColor DarkGray
+    Write-Host "                           keeping Start.ps1, the reports and the logs (the configuration stays in the vault)" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -UpdateOnly  Update without running anything" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -SkipUpdate  Run without checking GitHub" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -Version v1.0.0-rc.1  Update to a tag (or a branch or commit) instead of the latest" -ForegroundColor DarkGray
@@ -679,6 +709,117 @@ function Update-RepoFile {
     }
 }
 
+# -AutoClean, when the run ends: what MOSE downloaded or made here to work goes, the results stay. Only names MOSE
+# uses are deleted, so a file someone else put in this folder is never touched; the client's configuration and
+# passwords are in the vault, not here, and stay.
+function Invoke-AutoClean {
+    Write-Host ""
+    if ($GitClone) {
+        Write-Warning "-AutoClean: this folder is a git clone, so nothing is deleted."
+        return
+    }
+
+    # The scripts started from the Script Manager (-Gui) may still run: they end first.
+    $running = @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId = $PID" -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -in 'powershell.exe', 'pwsh.exe' })
+    if ($running.Count -gt 0) {
+        Write-Host "-AutoClean: waiting for the $($running.Count) script(s) still running to end..." -ForegroundColor DarkGray
+        foreach ($process in $running) {
+            Wait-Process -Id $process.ProcessId -ErrorAction SilentlyContinue
+        }
+    }
+
+    # Every script of the configuration (a tool listed with options, "Update-Veeam.ps1 -Diagnose", by its file),
+    # the configuration, the settings of this computer, the GitHub token and the caches.
+    $names = New-Object System.Collections.Generic.List[string]
+    if (Test-Path -LiteralPath $ConfigPath -PathType Leaf) {
+        try {
+            $cleanConfig = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
+            foreach ($group in 'Files', 'Modules', 'Keeper', 'Skills', 'Audit', 'Scripts', 'Tools') {
+                if ($cleanConfig.PSObject.Properties[$group]) {
+                    foreach ($entry in @($cleanConfig.$group)) {
+                        $names.Add(("$entry" -replace '^(.+?\.ps1)\s+.*$', '$1'))
+                    }
+                }
+            }
+        }
+        catch {
+            Write-Warning "-AutoClean: $ConfigPath can't be read, so only the settings are deleted: $($_.Exception.Message)"
+        }
+    }
+    foreach ($name in 'updater.config.json', 'scripts.local.json', 'modules.local.json', 'installed-version.txt', 'github-token.xml', 'keeper.local.json', 'Renew-CommvaultToken.log') {
+        $names.Add($name)
+    }
+
+    $self = Split-Path -Leaf $PSCommandPath
+    $files = @($names | Where-Object { $_ -and $_ -ne $self } | Select-Object -Unique | ForEach-Object { Join-Path $PSScriptRoot $_ })
+    # The vault password of Renew-CommvaultToken.ps1, and the Subscriptions exports kept for the next reports.
+    $files += @(Get-ChildItem -LiteralPath $PSScriptRoot -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -like '*.password.xml' -or $_.Name -like 'Subscriptions_*.csv' } | ForEach-Object { $_.FullName })
+    # What the scripts leave in the temporary folder when a run stops halfway, and the download of Update-Veeam.ps1
+    # (its logs stay).
+    $temp = [System.IO.Path]::GetTempPath()
+    $files += @(Get-ChildItem -LiteralPath $temp -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -like 'MOSE-*' -or $_.Name -like 'mose-audit-dev-*' -or $_.Name -like 'VeeamReport_*.md*' -or $_.Name -like 'VeeamReportCredential_*.xml' } |
+        ForEach-Object { $_.FullName })
+    $veeamFolder = Join-Path $env:ProgramData 'MOSE\Update-Veeam'
+    $files += @(Get-ChildItem -LiteralPath $veeamFolder -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Extension -in '.iso', '.exe', '.part' -or $_.Name -like 'answer_*.xml' } | ForEach-Object { $_.FullName })
+    $folders = @((Join-Path $PSScriptRoot 'audit-cache'), (Join-Path $PSScriptRoot 'skills-upload')) +
+        @(Get-ChildItem -LiteralPath $temp -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -like 'gh-update-*' -or $_.Name -like 'CommvaultReport_*' -or $_.Name -like 'MOSE-winget-*' } |
+            ForEach-Object { $_.FullName })
+
+    $deleted = 0
+    $failed = @()
+    foreach ($file in $files) {
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
+            continue
+        }
+        try {
+            Remove-Item -LiteralPath $file -Force -ErrorAction Stop
+            $deleted++
+        }
+        catch {
+            $failed += $file
+        }
+    }
+    foreach ($folder in $folders) {
+        if (-not (Test-Path -LiteralPath $folder -PathType Container)) {
+            continue
+        }
+        try {
+            Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction Stop
+            $deleted++
+        }
+        catch {
+            $failed += $folder
+        }
+    }
+
+    # The folders the skills' files were in (skills\health-check-summary\assets...), once empty, deepest first.
+    $subfolders = @($names | Where-Object { $_ -match '[\\/]' } | ForEach-Object {
+            $folder = Split-Path -Parent ($_ -replace '/', '\')
+            while ($folder) {
+                $folder
+                $folder = Split-Path -Parent $folder
+            }
+        } | Select-Object -Unique | Sort-Object -Property Length -Descending)
+    foreach ($folder in $subfolders) {
+        $path = Join-Path $PSScriptRoot $folder
+        if ((Test-Path -LiteralPath $path -PathType Container) -and -not (Get-ChildItem -LiteralPath $path -Force -ErrorAction SilentlyContinue)) {
+            Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    Write-Host "-AutoClean: deleted $deleted file(s) and folder(s) MOSE downloaded or made to work." -ForegroundColor Green
+    foreach ($item in $failed) {
+        Write-Warning "-AutoClean: could not delete $item (in use?)."
+    }
+    $left = @(Get-ChildItem -LiteralPath $PSScriptRoot -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+    Write-Host "Left in ${PSScriptRoot}: $($left -join ', ')" -ForegroundColor DarkGray
+}
+
 if (-not $UpdatesApplied -and ($FirstRun -or -not $SkipUpdate)) {
     $restart = $false
     $skillsChanged = @()
@@ -796,161 +937,169 @@ if (-not $UpdatesApplied -and ($FirstRun -or -not $SkipUpdate)) {
     }
 }
 
-if ($UpdateOnly) {
-    return
-}
-
-if ($Configure) {
-    & (Join-Path $PSScriptRoot "Configure.ps1") -MultiClientMode:$MultiClientMode
-    return
-}
-
-if ($Keeper) {
-    # -Gui: its window instead of its questions.
-    & (Join-Path $PSScriptRoot "Keeper.ps1") -Gui:$Gui
-    return
-}
-
-if ($Skills) {
-    & (Join-Path $PSScriptRoot "Install-Skills.ps1") -OpenUpload -ReportSite
-    return
-}
-
-if ($CleanWUBackup) {
-    & (Join-Path $PSScriptRoot "Clean-WU-Backup.ps1") -Silent:$Silent
-    return
-}
-
-if ($RepairWindows) {
-    & (Join-Path $PSScriptRoot "Repair-Windows.ps1") -Silent:$Silent
-    return
-}
-
-if ($CleanWinSxS) {
-    & (Join-Path $PSScriptRoot "Clean-WinSxS.ps1") -Silent:$Silent
-    return
-}
-
-if ($InstallWinget) {
-    & (Join-Path $PSScriptRoot "Install-Winget.ps1") -Silent:$Silent
-    return
-}
-
-if ($UpdateVeeam) {
-    $veeamParameters = @{ Silent = $Silent }
-    if ($TargetVersion) {
-        $veeamParameters.TargetVersion = $TargetVersion
+# The run itself; -AutoClean then cleans, also when it failed or was stopped (Ctrl+C).
+try {
+    if ($UpdateOnly) {
+        return
     }
-    & (Join-Path $PSScriptRoot "Update-Veeam.ps1") @veeamParameters
-    return
-}
 
-if ($VeeamAvExclusions) {
-    & (Join-Path $PSScriptRoot "Set-VeeamAvExclusions.ps1") -Silent:$Silent
-    return
-}
+    if ($Configure) {
+        & (Join-Path $PSScriptRoot "Configure.ps1") -MultiClientMode:$MultiClientMode
+        return
+    }
 
-if ($ForceOnlineWU -or $ForceWSUSWU) {
-    $updateParameters = @{ DeepReset = $DeepReset }
-    if ($TargetVersion) {
-        $updateParameters.TargetVersion = $TargetVersion
+    if ($Keeper) {
+        # -Gui: its window instead of its questions.
+        & (Join-Path $PSScriptRoot "Keeper.ps1") -Gui:$Gui
+        return
     }
-    if ($ForceReboot) {
-        $updateParameters.ForceReboot = $true
-    }
-    if ($NoReboot) {
-        $updateParameters.NoReboot = $true
-    }
-    if ($WsusServer) {
-        $updateParameters.WsusServer = $WsusServer
-    }
-    if ($Silent) {
-        $updateParameters.Silent = $true
-    }
-    # Written without strict mode, which is on here.
-    Set-StrictMode -Off
-    & (Join-Path $PSScriptRoot $(if ($ForceOnlineWU) { "Force-Online-WU.ps1" } else { "Force-WSUS-Client.ps1" })) @updateParameters
-    return
-}
 
-if ($Audit) {
-    # The audit's options given to Start.ps1 go on to it.
-    $auditParameters = @{}
-    foreach ($name in $auditOptions) {
-        if ($PSBoundParameters.ContainsKey($name)) {
-            $auditParameters[$name] = $PSBoundParameters[$name]
+    if ($Skills) {
+        & (Join-Path $PSScriptRoot "Install-Skills.ps1") -OpenUpload -ReportSite
+        return
+    }
+
+    if ($CleanWUBackup) {
+        & (Join-Path $PSScriptRoot "Clean-WU-Backup.ps1") -Silent:$Silent
+        return
+    }
+
+    if ($RepairWindows) {
+        & (Join-Path $PSScriptRoot "Repair-Windows.ps1") -Silent:$Silent
+        return
+    }
+
+    if ($CleanWinSxS) {
+        & (Join-Path $PSScriptRoot "Clean-WinSxS.ps1") -Silent:$Silent
+        return
+    }
+
+    if ($InstallWinget) {
+        & (Join-Path $PSScriptRoot "Install-Winget.ps1") -Silent:$Silent
+        return
+    }
+
+    if ($UpdateVeeam) {
+        $veeamParameters = @{ Silent = $Silent }
+        if ($TargetVersion) {
+            $veeamParameters.TargetVersion = $TargetVersion
+        }
+        & (Join-Path $PSScriptRoot "Update-Veeam.ps1") @veeamParameters
+        return
+    }
+
+    if ($VeeamAvExclusions) {
+        & (Join-Path $PSScriptRoot "Set-VeeamAvExclusions.ps1") -Silent:$Silent
+        return
+    }
+
+    if ($ForceOnlineWU -or $ForceWSUSWU) {
+        $updateParameters = @{ DeepReset = $DeepReset }
+        if ($TargetVersion) {
+            $updateParameters.TargetVersion = $TargetVersion
+        }
+        if ($ForceReboot) {
+            $updateParameters.ForceReboot = $true
+        }
+        if ($NoReboot) {
+            $updateParameters.NoReboot = $true
+        }
+        if ($WsusServer) {
+            $updateParameters.WsusServer = $WsusServer
+        }
+        if ($Silent) {
+            $updateParameters.Silent = $true
+        }
+        # Written without strict mode, which is on here.
+        Set-StrictMode -Off
+        & (Join-Path $PSScriptRoot $(if ($ForceOnlineWU) { "Force-Online-WU.ps1" } else { "Force-WSUS-Client.ps1" })) @updateParameters
+        return
+    }
+
+    if ($Audit) {
+        # The audit's options given to Start.ps1 go on to it.
+        $auditParameters = @{}
+        foreach ($name in $auditOptions) {
+            if ($PSBoundParameters.ContainsKey($name)) {
+                $auditParameters[$name] = $PSBoundParameters[$name]
+            }
+        }
+        # The window is the default; -Console runs it in the terminal, and -NonInteractive always runs
+        # headless (the window needs someone), so it stays in the terminal too.
+        if ($Gui -or (-not $Console -and -not $NonInteractive)) {
+            $auditParameters.Gui = $true
+        }
+        & (Join-Path $PSScriptRoot "Audit.ps1") @auditParameters
+        return
+    }
+
+    # A partial report: only some servers (-Only, -Choose).
+    $reportParameters = @{}
+    if ($Only) {
+        $reportParameters.Only = $Only
+    }
+    if ($Choose) {
+        $reportParameters.Choose = $true
+    }
+    # Runs the report of the client vault picked, even when the report is turned off in the Script Manager.
+    if ($MultiClientMode) {
+        $reportParameters.MultiClientMode = $true
+    }
+    # The report also as RTF, next to the Markdown file.
+    if ($OutRTF) {
+        $reportParameters.OutRTF = $true
+    }
+
+    if ($DryRun) {
+        & (Join-Path $PSScriptRoot "Report.ps1") -DryRun @reportParameters | Out-Null
+        return
+    }
+
+    if ($DebugLog) {
+        & (Join-Path $PSScriptRoot "Report.ps1") -DebugLog @reportParameters | Out-Null
+        return
+    }
+
+    if ($Gui) {
+        & (Join-Path $PSScriptRoot "Manager.ps1")
+        return
+    }
+
+    if ($reportParameters.Count -gt 0) {
+        & (Join-Path $PSScriptRoot "Report.ps1") @reportParameters
+        return
+    }
+
+    # 3. Run every script in the config unless it was turned off on this computer in Manager.ps1.
+    Write-Host "Running scripts..." -ForegroundColor DarkGray
+    if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
+        throw "Required file not found: '$ConfigPath'. Run .\Start.ps1 again to download it."
+    }
+    $config = Get-Content -Path $ConfigPath -Raw | ConvertFrom-Json
+    $statePath = Join-Path $PSScriptRoot "scripts.local.json"
+    $turnedOff = @()
+    if (Test-Path $statePath) {
+        $turnedOff = @((Get-Content -Path $statePath -Raw | ConvertFrom-Json).PSObject.Properties |
+            Where-Object { -not $_.Value } |
+            ForEach-Object { $_.Name })
+    }
+
+    foreach ($name in $config.Scripts) {
+        if ($turnedOff -contains $name) {
+            Write-Host "Skipped (turned off): $name"
+            continue
+        }
+
+        try {
+            & (Join-Path $PSScriptRoot $name)
+        }
+        catch {
+            Write-Warning "$name failed: $($_.Exception.Message)"
         }
     }
-    # The window is the default; -Console runs it in the terminal, and -NonInteractive always runs
-    # headless (the window needs someone), so it stays in the terminal too.
-    if ($Gui -or (-not $Console -and -not $NonInteractive)) {
-        $auditParameters.Gui = $true
-    }
-    & (Join-Path $PSScriptRoot "Audit.ps1") @auditParameters
-    return
 }
-
-# A partial report: only some servers (-Only, -Choose).
-$reportParameters = @{}
-if ($Only) {
-    $reportParameters.Only = $Only
-}
-if ($Choose) {
-    $reportParameters.Choose = $true
-}
-# Runs the report of the client vault picked, even when the report is turned off in the Script Manager.
-if ($MultiClientMode) {
-    $reportParameters.MultiClientMode = $true
-}
-# The report also as RTF, next to the Markdown file.
-if ($OutRTF) {
-    $reportParameters.OutRTF = $true
-}
-
-if ($DryRun) {
-    & (Join-Path $PSScriptRoot "Report.ps1") -DryRun @reportParameters | Out-Null
-    return
-}
-
-if ($DebugLog) {
-    & (Join-Path $PSScriptRoot "Report.ps1") -DebugLog @reportParameters | Out-Null
-    return
-}
-
-if ($Gui) {
-    & (Join-Path $PSScriptRoot "Manager.ps1")
-    return
-}
-
-if ($reportParameters.Count -gt 0) {
-    & (Join-Path $PSScriptRoot "Report.ps1") @reportParameters
-    return
-}
-
-# 3. Run every script in the config unless it was turned off on this computer in Manager.ps1.
-Write-Host "Running scripts..." -ForegroundColor DarkGray
-if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
-    throw "Required file not found: '$ConfigPath'. Run .\Start.ps1 again to download it."
-}
-$config = Get-Content -Path $ConfigPath -Raw | ConvertFrom-Json
-$statePath = Join-Path $PSScriptRoot "scripts.local.json"
-$turnedOff = @()
-if (Test-Path $statePath) {
-    $turnedOff = @((Get-Content -Path $statePath -Raw | ConvertFrom-Json).PSObject.Properties |
-        Where-Object { -not $_.Value } |
-        ForEach-Object { $_.Name })
-}
-
-foreach ($name in $config.Scripts) {
-    if ($turnedOff -contains $name) {
-        Write-Host "Skipped (turned off): $name"
-        continue
-    }
-
-    try {
-        & (Join-Path $PSScriptRoot $name)
-    }
-    catch {
-        Write-Warning "$name failed: $($_.Exception.Message)"
+finally {
+    if ($AutoClean) {
+        Invoke-AutoClean
     }
 }
