@@ -55,11 +55,13 @@ function Import-ScriptList {
         $list.Items.Add($item) | Out-Null
     }
 
-    # Tools only run when started from this window, never with Start.ps1: they stay unchecked.
+    # Tools only run when started from this window, never with Start.ps1: they stay unchecked. One not on this
+    # computer yet is downloaded the first time it is started, which its status says.
     if ($config.PSObject.Properties["Tools"]) {
         foreach ($name in $config.Tools) {
             $item = New-Object System.Windows.Forms.ListViewItem($name)
-            $item.SubItems.Add("") | Out-Null
+            $toolFile = $name -replace '^(.+?\.ps1)\s+.*$', '$1'
+            $item.SubItems.Add($(if (Test-Path -LiteralPath (Join-Path $PSScriptRoot $toolFile) -PathType Leaf) { "" } else { "Downloaded when started" })) | Out-Null
             $item.SubItems.Add("") | Out-Null
             $item.Tag = "Tool"
             $item.Group = $list.Groups["Tools"]
@@ -748,7 +750,9 @@ function Show-ToolOptions {
 
 function Start-ScriptItem {
     param(
-        [object]$Item
+        [object]$Item,
+        # Started again after the download of its scripts.
+        [switch]$AfterDownload
     )
 
     # A tool can be listed with its options, e.g. "Clean-WinSxS.ps1 -AnalyzeOnly".
@@ -760,15 +764,35 @@ function Start-ScriptItem {
     }
     $path = Join-Path $PSScriptRoot $file
 
-    # A tool whose scripts are only downloaded where they are used (the audit's, Keeper's) and are not here yet:
-    # Start.ps1 downloads them first, then its options window opens.
-    if ($Item.Tag -eq "Tool" -and -not (Test-Path -LiteralPath $path -PathType Leaf)) {
+    # A tool not here yet, or without a file it needs: the tools are only downloaded where they are used (ToolFiles
+    # in the config, with the files each one needs), and so are the audit's and Keeper's scripts. Start.ps1 downloads
+    # it first, then its options window opens; once only, so that a download that fails is said, not tried forever.
+    if ($Item.Tag -eq "Tool") {
         $config = Get-Content -Path $ConfigPath -Raw | ConvertFrom-Json
-        $group = @('Audit', 'Keeper' | Where-Object { $config.PSObject.Properties[$_] -and @($config.$_) -contains $file }) | Select-Object -First 1
-        if ($group) {
-            $script:Log += "$file is not on this computer yet: Start.ps1 -$group -UpdateOnly downloads it first.`r`n"
+        $download = ""
+        $toolFiles = $config.PSObject.Properties["ToolFiles"]
+        if ($toolFiles -and $toolFiles.Value.PSObject.Properties[$file]) {
+            $needs = @($file) + @($toolFiles.Value.$file | Where-Object { $_ })
+            if (@($needs | Where-Object { -not (Test-Path -LiteralPath (Join-Path $PSScriptRoot $_) -PathType Leaf) }).Count -gt 0) {
+                $download = "-Tool '$($file -replace "'", "''")' -UpdateOnly"
+            }
+        }
+        elseif (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+            $group = @('Audit', 'Keeper' | Where-Object { $config.PSObject.Properties[$_] -and @($config.$_) -contains $file }) | Select-Object -First 1
+            if ($group) {
+                $download = "-$group -UpdateOnly"
+            }
+        }
+        if ($download -and $AfterDownload) {
+            $script:Log += "$file could not be downloaded: see the lines above.`r`n`r`n"
+            Set-ItemStatus -Item $Item -Status "Not downloaded"
             Show-Output $script:Log
-            Add-Job -Label "Download of $file" -Path (Join-Path $PSScriptRoot "Start.ps1") -Arguments "-$group -UpdateOnly" -Item $Item -Hidden -ThenStart $Item
+            return
+        }
+        if ($download) {
+            $script:Log += "$file is not on this computer yet: Start.ps1 $download downloads it first.`r`n"
+            Show-Output $script:Log
+            Add-Job -Label "Download of $file" -Path (Join-Path $PSScriptRoot "Start.ps1") -Arguments $download -Item $Item -Hidden -ThenStart $Item
             return
         }
     }
@@ -906,7 +930,7 @@ $timer.Add_Tick({
     Show-Output $script:Log
     # A tool whose scripts this job downloaded: its options window now.
     if ($job.ThenStart -and $exitCode -eq 0) {
-        Start-ScriptItem $job.ThenStart
+        Start-ScriptItem $job.ThenStart -AfterDownload
     }
     Start-NextJob
 })

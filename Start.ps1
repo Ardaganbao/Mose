@@ -37,6 +37,12 @@ param(
     [Parameter()]
     [switch]$AutoClean,
 
+    # Download these tools, with the files they need, when they are not here yet: a tool is only downloaded where
+    # it is used (its switch, e.g. -UpdateVeeam, does the same), e.g. -Tool Update-Veeam.ps1 -UpdateOnly. The
+    # Script Manager uses it the first time a tool is started there.
+    [Parameter()]
+    [string[]]$Tool,
+
     # Open Manager.ps1 after updating instead of running the scripts; with -Keeper, the Keeper window;
     # with -Audit, the audit window.
     [Parameter()]
@@ -387,6 +393,18 @@ $ModuleListPath = Join-Path $PSScriptRoot "modules.local.json"
 # GitHub, so only the missing ones are downloaded (e.g. a module just added to the configuration).
 $GitClone = Test-Path -LiteralPath (Join-Path $PSScriptRoot ".git")
 
+# The tools are only downloaded where they are used (ToolFiles in the config): the one this run starts, by its
+# switch or -Tool, comes with the files it needs; those already here are kept up to date.
+$ToolSwitches = [ordered]@{
+    ForceOnlineWU = 'Force-Online-WU.ps1'; ForceWSUSWU = 'Force-WSUS-Client.ps1'; CleanWUBackup = 'Clean-WU-Backup.ps1'
+    RepairWindows = 'Repair-Windows.ps1'; CleanWinSxS = 'Clean-WinSxS.ps1'; InstallWinget = 'Install-Winget.ps1'
+    UpdateVeeam = 'Update-Veeam.ps1'; VeeamAvExclusions = 'Set-VeeamAvExclusions.ps1'; CommvaultAvExclusions = 'Set-CommvaultAvExclusions.ps1'
+}
+$WantedTools = @(@($ToolSwitches.Keys | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { $ToolSwitches[$_] }) +
+    @($Tool | Where-Object { $_ } | ForEach-Object { "$_".Trim() }) | Select-Object -Unique)
+# A tool wanted that is not here is downloaded, even with -SkipUpdate.
+$ToolMissing = @($WantedTools | Where-Object { -not (Test-Path -LiteralPath (Join-Path $PSScriptRoot $_) -PathType Leaf) }).Count -gt 0
+
 # onIT logo as pixels: T = teal, W = white, N = navy, . = background.
 # Each console line shows two pixel rows using half-block characters.
 $LogoPixels = @(
@@ -590,6 +608,8 @@ elseif (-not $Quiet) {
     Write-Host "  .\Start.ps1 -Gui         Open the Script Manager to turn reports on/off and run them" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -AutoClean   With any of these: when it ends, delete the scripts and what they made to work," -ForegroundColor DarkGray
     Write-Host "                           keeping Start.ps1, the reports and the logs (the configuration stays in the vault)" -ForegroundColor DarkGray
+    Write-Host "  .\Start.ps1 -Tool Update-Veeam.ps1 -UpdateOnly  Download a tool now: each one is downloaded the first time" -ForegroundColor DarkGray
+    Write-Host "                           it is used (its switch, or the Script Manager)" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -UpdateOnly  Update without running anything" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -SkipUpdate  Run without checking GitHub" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -Version v1.0.0-rc.1  Update to a tag (or a branch or commit) instead of the latest" -ForegroundColor DarkGray
@@ -781,6 +801,13 @@ function Invoke-AutoClean {
                     }
                 }
             }
+            # The tools, downloaded where they were used, and the files they need.
+            if ($cleanConfig.PSObject.Properties['ToolFiles']) {
+                foreach ($entry in $cleanConfig.ToolFiles.PSObject.Properties) {
+                    $names.Add($entry.Name)
+                    foreach ($need in @($entry.Value | Where-Object { $_ })) { $names.Add("$need") }
+                }
+            }
         }
         catch {
             Write-Warning "-AutoClean: $ConfigPath can't be read, so only the settings are deleted: $($_.Exception.Message)"
@@ -859,7 +886,7 @@ function Invoke-AutoClean {
     Write-Host "Left in ${PSScriptRoot}: $($left -join ', ')" -ForegroundColor DarkGray
 }
 
-if (-not $UpdatesApplied -and ($FirstRun -or -not $SkipUpdate)) {
+if (-not $UpdatesApplied -and ($FirstRun -or -not $SkipUpdate -or $ToolMissing)) {
     $restart = $false
     $skillsChanged = @()
 
@@ -910,6 +937,20 @@ if (-not $UpdatesApplied -and ($FirstRun -or -not $SkipUpdate)) {
         if ($config.PSObject.Properties['Audit']) {
             $files += @($config.Audit | Where-Object { $Audit -or (Test-Path -LiteralPath (Join-Path $PSScriptRoot $_) -PathType Leaf) })
         }
+        # The tools only where they are used: the one started now, with the files it needs, and those already here.
+        if ($config.PSObject.Properties['ToolFiles']) {
+            $known = @($config.ToolFiles.PSObject.Properties | ForEach-Object { $_.Name })
+            foreach ($name in @($WantedTools | Where-Object { $known -notcontains $_ -and @($config.Files) -notcontains $_ })) {
+                Write-Warning "-Tool $name`: not a tool of updater.config.json (ToolFiles)."
+            }
+            foreach ($entry in $config.ToolFiles.PSObject.Properties) {
+                if ($WantedTools -contains $entry.Name -or (Test-Path -LiteralPath (Join-Path $PSScriptRoot $entry.Name) -PathType Leaf)) {
+                    $files += $entry.Name
+                    $files += @($entry.Value | Where-Object { $_ })
+                }
+            }
+        }
+        $files = @($files | Select-Object -Unique)
         $changed = @($files | Where-Object { Update-RepoFile -Name $_ })
         $skillsChanged = @($changed | Where-Object { $config.PSObject.Properties['Skills'] -and @($config.Skills) -contains $_ })
 
@@ -974,6 +1015,13 @@ if (-not $UpdatesApplied -and ($FirstRun -or -not $SkipUpdate)) {
         & $PSCommandPath @PSBoundParameters -UpdatesApplied
         return
     }
+}
+
+# A tool this run needs that could not be downloaded (GitHub not reachable): said, rather than "not recognized".
+$stillMissing = @($WantedTools | Where-Object { -not (Test-Path -LiteralPath (Join-Path $PSScriptRoot $_) -PathType Leaf) })
+if ($stillMissing.Count -gt 0) {
+    $message = "$($stillMissing -join ', ') could not be downloaded (tools are downloaded the first time they are used): run .\Start.ps1 -Tool $($stillMissing -join ',') -UpdateOnly where GitHub can be reached."
+    if ($UpdateOnly) { Write-Warning $message } else { throw $message }
 }
 
 # The run itself; -AutoClean then cleans, also when it failed or was stopped (Ctrl+C).
