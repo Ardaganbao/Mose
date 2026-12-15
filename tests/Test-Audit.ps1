@@ -565,9 +565,10 @@ param([string]$Client, [string[]]$Domain, [string[]]$Subnet, [string[]]$AddSubne
     New-Item -ItemType Directory -Path $managerFolder | Out-Null
     # Start.ps1 only has to be there: the button checks it, and its process is not started.
     Copy-Item -LiteralPath (Join-Path $repository 'updater.config.json'), (Join-Path $repository 'Start.ps1') -Destination $managerFolder
-    # The window opens out of sight, its button is clicked, and the process it would start is only kept.
+    # The window opens out of sight, its button is clicked, and the process it would start is only kept, with the
+    # script it would run (a file of its own, deleted when the job ends).
     & $patch (Join-Path $repository 'Manager.ps1') (Join-Path $managerFolder 'Manager.ps1') @(
-        , @('$job.Process = [System.Diagnostics.Process]::Start($info)', '$global:TestStarted.Add($info); $job.Process = [pscustomobject]@{ HasExited = $true; ExitCode = 0 }')
+        , @('$job.Process = [System.Diagnostics.Process]::Start($info)', '$global:TestStarted.Add([pscustomobject]@{ Info = $info; Text = [IO.File]::ReadAllText($job.RunnerFile) }); $job.Process = [pscustomobject]@{ HasExited = $true; ExitCode = 0 }')
         , @('[void]$form.ShowDialog()', @'
 $global:TestStarted = New-Object System.Collections.Generic.List[object]
 $form.StartPosition = 'Manual'
@@ -579,7 +580,7 @@ $form.Show()
 'BUTTONS: ' + (@($buttons.Controls | ForEach-Object { $_.Text }) -join ' | ')
 @($buttons.Controls | Where-Object { $_.Text -eq 'IT audit' })[0].PerformClick()
 [System.Windows.Forms.Application]::DoEvents()
-foreach ($info in $global:TestStarted) { 'STARTED: ' + ([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String(($info.Arguments -split ' ')[-1])) -replace '\r?\n', ' ; ') + ' WINDOW: ' + $info.UseShellExecute }
+foreach ($started in $global:TestStarted) { 'STARTED: ' + ($started.Text -replace '\r?\n', ' ; ') + ' ARGUMENTS: ' + $started.Info.Arguments + ' WINDOW: ' + $started.Info.UseShellExecute }
 $form.Close()
 '@)
     )
@@ -590,6 +591,7 @@ $form.Close()
     Test-Value 'one click starts one script' $startedJobs.Count '1'
     Test-That 'Start.ps1 -Audit -Gui, of the Script Manager''s folder: the audit window' ("$startedJobs" -match [regex]::Escape("& '$(Join-Path $managerFolder 'Start.ps1')' -Audit -Gui ")) "$startedJobs"
     Test-That 'in its own window, for its questions' ("$startedJobs" -match 'WINDOW: True') "$startedJobs"
+    Test-That 'run from a file, not an encoded command that security software refuses' ("$startedJobs" -match 'ARGUMENTS: -NoProfile -ExecutionPolicy Bypass -File "' -and "$startedJobs" -notmatch 'EncodedCommand') "$startedJobs"
 
     Write-Section 'The audit window'
     $windowFolder = Join-Path $work 'window'

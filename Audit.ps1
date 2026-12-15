@@ -1,3 +1,9 @@
+<#
+.SYNOPSIS
+    IT audit of a client: its network and devices, Active Directory, the Windows servers and computers, Microsoft 365
+    and the public domains, written to <Client>_Audit_<yyyy-MM-dd>.md (the findings first), .json and .drawio.
+    -Gui opens the audit window, which asks for everything first.
+#>
 [CmdletBinding()]
 param(
     [Parameter(HelpMessage = 'The client audited: the title and file name of the audit.')]

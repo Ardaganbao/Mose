@@ -130,10 +130,12 @@ function Add-Job {
         [string]$Arguments = "",
         [object]$Item,
         [switch]$ReloadList,
-        [switch]$Hidden
+        [switch]$Hidden,
+        # An item of the list to start once this job ended well (a tool whose scripts this job downloads).
+        [object]$ThenStart
     )
 
-    $script:Queue.Enqueue(@{ Label = $Label; Path = $Path; Arguments = $Arguments; Item = $Item; ReloadList = [bool]$ReloadList; Hidden = [bool]$Hidden })
+    $script:Queue.Enqueue(@{ Label = $Label; Path = $Path; Arguments = $Arguments; Item = $Item; ReloadList = [bool]$ReloadList; Hidden = [bool]$Hidden; ThenStart = $ThenStart })
     Set-ItemStatus -Item $Item -Status "Waiting..."
     Start-NextJob
 }
@@ -202,7 +204,9 @@ function Start-NextJob {
 
     # Run in a new PowerShell process; *>&1 | Tee-Object shows every stream, including Write-Host,
     # in its window and copies it to the file shown here (Show-MoseRecord: see $script:RunnerHelpers).
+    # It runs from a file of its own, not an encoded command (-EncodedCommand), which security software often refuses.
     $job.OutFile = [System.IO.Path]::GetTempFileName()
+    $job.RunnerFile = Join-Path ([System.IO.Path]::GetTempPath()) "MOSE-run-$([guid]::NewGuid().ToString('N')).ps1"
     $scriptPath = $job.Path -replace "'", "''"
     $outFile = $job.OutFile -replace "'", "''"
     $title = $job.Label -replace "'", "''"
@@ -215,9 +219,12 @@ catch { `$_ *>> '$outFile'; `$code = 1 }
 exit `$code
 "@
 
+    # With a byte order mark, so that Windows PowerShell reads a path with accents right.
+    [System.IO.File]::WriteAllText($job.RunnerFile, $command, (New-Object System.Text.UTF8Encoding($true)))
+
     $info = New-Object System.Diagnostics.ProcessStartInfo
     $info.FileName = $PowerShellPath
-    $info.Arguments = "-NoProfile -ExecutionPolicy Bypass -EncodedCommand " + [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($command))
+    $info.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$($job.RunnerFile)`""
     if ($job.Hidden) {
         $info.UseShellExecute = $false
         $info.CreateNoWindow = $true
@@ -229,7 +236,19 @@ exit `$code
     }
 
     $job.Started = Get-Date
-    $job.Process = [System.Diagnostics.Process]::Start($info)
+    try {
+        $job.Process = [System.Diagnostics.Process]::Start($info)
+    }
+    catch {
+        # Refused, e.g. by security software ("Access is denied"): said here, and the next job goes on.
+        $why = if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message }
+        $script:Log += "=== $($job.Label)`r`nPowerShell could not be started: $why`r`n`r`n"
+        Set-ItemStatus -Item $job.Item -Status "Not started"
+        Remove-Item -LiteralPath $job.OutFile, $job.RunnerFile -Force -ErrorAction SilentlyContinue
+        Show-Output $script:Log
+        Start-NextJob
+        return
+    }
     $script:Current = $job
     $script:Log += "=== $($job.Label)  ($($job.Started.ToString('HH:mm:ss')))`r`n"
     Set-ItemStatus -Item $job.Item -Status "Running..."
@@ -315,23 +334,50 @@ function Get-ToolOptions {
         $name = $parameter.Name.VariablePath.UserPath
         $type = $parameter.StaticType
         $choices = @()
+        $helpMessage = ""
+        $hidden = $false
         foreach ($attribute in $parameter.Attributes) {
-            if ($attribute -is [System.Management.Automation.Language.AttributeAst] -and $attribute.TypeName.Name -eq "ValidateSet") {
+            if ($attribute -isnot [System.Management.Automation.Language.AttributeAst]) {
+                continue
+            }
+            if ($attribute.TypeName.Name -eq "ValidateSet") {
                 $choices = @($attribute.PositionalArguments | ForEach-Object { "$($_.SafeGetValue())" })
             }
+            # [Parameter(HelpMessage = '...')], the help of a script without comment help (Audit.ps1), and
+            # [Parameter(DontShow)], an option set by another script, not by hand.
+            if ($attribute.TypeName.Name -eq "Parameter") {
+                foreach ($argument in $attribute.NamedArguments) {
+                    if ($argument.ArgumentName -eq "HelpMessage") {
+                        try { $helpMessage = "$($argument.Argument.SafeGetValue())" } catch { }
+                    }
+                    if ($argument.ArgumentName -eq "DontShow") {
+                        $hidden = $argument.ExpressionOmitted
+                        if (-not $hidden) {
+                            try { $hidden = [bool]$argument.Argument.SafeGetValue() } catch { }
+                        }
+                    }
+                }
+            }
+        }
+        if ($hidden) {
+            continue
         }
 
+        # Several values, even from a fixed list (Audit.ps1 -Skip Network,SpeedTest), are typed with commas.
         $kind = "Other"
         if ($type -eq [switch]) { $kind = "Switch" }
         elseif ($type -eq [bool]) { $kind = "Bool" }
+        elseif ($type.IsArray -and ($type.GetElementType() -eq [string] -or $numbers -contains $type.GetElementType())) { $kind = "List" }
         elseif ($choices.Count -gt 0) { $kind = "Choice" }
         elseif ($numbers -contains $type) { $kind = "Number" }
-        elseif ($type.IsArray -and ($type.GetElementType() -eq [string] -or $numbers -contains $type.GetElementType())) { $kind = "List" }
         elseif ($type -eq [string] -or $type -eq [object]) { $kind = "Text" }
 
-        $text = ""
+        $text = ($helpMessage -replace '\s+', ' ').Trim()
         if ($help -and $help.Parameters.ContainsKey($name.ToUpperInvariant())) {
             $text = ($help.Parameters[$name.ToUpperInvariant()] -replace '\s+', ' ').Trim()
+        }
+        if ($kind -eq "List" -and $choices.Count -gt 0) {
+            $text = ("$text One or more of: $($choices -join ', ').").Trim()
         }
 
         [pscustomobject]@{
@@ -714,6 +760,19 @@ function Start-ScriptItem {
     }
     $path = Join-Path $PSScriptRoot $file
 
+    # A tool whose scripts are only downloaded where they are used (the audit's, Keeper's) and are not here yet:
+    # Start.ps1 downloads them first, then its options window opens.
+    if ($Item.Tag -eq "Tool" -and -not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        $config = Get-Content -Path $ConfigPath -Raw | ConvertFrom-Json
+        $group = @('Audit', 'Keeper' | Where-Object { $config.PSObject.Properties[$_] -and @($config.$_) -contains $file }) | Select-Object -First 1
+        if ($group) {
+            $script:Log += "$file is not on this computer yet: Start.ps1 -$group -UpdateOnly downloads it first.`r`n"
+            Show-Output $script:Log
+            Add-Job -Label "Download of $file" -Path (Join-Path $PSScriptRoot "Start.ps1") -Arguments "-$group -UpdateOnly" -Item $Item -Hidden -ThenStart $Item
+            return
+        }
+    }
+
     # A tool changes this computer, and a double-click is enough to start it: its options window comes first, and
     # it runs only with its Run button.
     if ($Item.Tag -eq "Tool" -and (Test-Path -LiteralPath $path -PathType Leaf)) {
@@ -837,7 +896,7 @@ $timer.Add_Tick({
         Set-ItemStatus -Item $job.Item -Status "Failed (exit code $exitCode)" -LastRun $lastRun
     }
 
-    Remove-Item -Path $job.OutFile -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $job.OutFile, $job.RunnerFile -Force -ErrorAction SilentlyContinue
     $script:Current = $null
 
     if ($job.ReloadList) {
@@ -845,6 +904,10 @@ $timer.Add_Tick({
     }
 
     Show-Output $script:Log
+    # A tool whose scripts this job downloaded: its options window now.
+    if ($job.ThenStart -and $exitCode -eq 0) {
+        Start-ScriptItem $job.ThenStart
+    }
     Start-NextJob
 })
 

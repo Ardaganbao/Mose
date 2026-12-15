@@ -139,8 +139,8 @@ param(
     [Parameter()]
     [switch]$CleanWinSxS,
 
-    # With -ForceOnlineWU, -ForceWSUSWU, -CleanWUBackup, -RepairWindows, -CleanWinSxS, -InstallWinget, -UpdateVeeam
-    # or -VeeamAvExclusions: the tool asks nothing, it checks and fixes what it can (each tool says how; README,
+    # With -ForceOnlineWU, -ForceWSUSWU, -CleanWUBackup, -RepairWindows, -CleanWinSxS, -InstallWinget, -UpdateVeeam,
+    # -VeeamAvExclusions or -CommvaultAvExclusions: the tool asks nothing, it checks and fixes what it can (each tool says how; README,
     # "Silent runs").
     [Parameter()]
     [switch]$Silent,
@@ -162,6 +162,12 @@ param(
     # As administrator.
     [Parameter()]
     [switch]$VeeamAvExclusions,
+
+    # On a Commvault server (CommServe, MediaAgent, client): check the antivirus exclusions Commvault lists and add
+    # the missing ones to Microsoft Defender after a confirmation (Set-CommvaultAvExclusions.ps1), after updating,
+    # instead of the report. As administrator.
+    [Parameter()]
+    [switch]$CommvaultAvExclusions,
 
     # Run the IT audit of a client (Audit.ps1) after updating, instead of the report. The audit scripts
     # are downloaded the first time. The audit opens in a window by default; -Console runs it in the terminal.
@@ -223,11 +229,24 @@ param(
 
     # Set by Configure.ps1 to download the modules just added, without the welcome text.
     [Parameter(DontShow)]
-    [switch]$Quiet
+    [switch]$Quiet,
+
+    # Set by the one-liner: the parameters it was given, in a file deleted at once.
+    [Parameter(DontShow)]
+    [string]$ParameterFile
 )
 
+# Started by the one-liner: run again here with the parameters it was given (a switch, a list or a credential stays
+# what it is in the file, which a command line would not keep).
+if ($ParameterFile) {
+    $forwarded = Import-Clixml -LiteralPath $ParameterFile
+    Remove-Item -LiteralPath $ParameterFile -Force -ErrorAction SilentlyContinue
+    & $PSCommandPath @forwarded
+    return
+}
+
 # Before the update, so that nothing runs for a mistake.
-$updateTools = @('ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'InstallWinget', 'UpdateVeeam', 'VeeamAvExclusions' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" })
+$updateTools = @('ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'InstallWinget', 'UpdateVeeam', 'VeeamAvExclusions', 'CommvaultAvExclusions' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" })
 if ($updateTools.Count -gt 1) {
     throw "Only one at a time: $($updateTools -join ', ')."
 }
@@ -235,7 +254,7 @@ if ($WsusServer -and -not $ForceWSUSWU) {
     throw "-WsusServer goes with -ForceWSUSWU."
 }
 if ($Silent -and $updateTools.Count -eq 0) {
-    throw "-Silent goes with -ForceOnlineWU, -ForceWSUSWU, -CleanWUBackup, -RepairWindows, -CleanWinSxS, -InstallWinget, -UpdateVeeam or -VeeamAvExclusions."
+    throw "-Silent goes with -ForceOnlineWU, -ForceWSUSWU, -CleanWUBackup, -RepairWindows, -CleanWinSxS, -InstallWinget, -UpdateVeeam, -VeeamAvExclusions or -CommvaultAvExclusions."
 }
 foreach ($name in 'ForceReboot', 'NoReboot') {
     if ($PSBoundParameters.ContainsKey($name) -and -not ($ForceOnlineWU -or $ForceWSUSWU)) {
@@ -251,18 +270,18 @@ if ($ForceReboot -and $NoReboot) {
 if ($AutoClean -and $UpdateOnly) {
     throw "-AutoClean and -UpdateOnly don't go together: it would delete the files just downloaded."
 }
-if ($MultiClientMode -and ($Gui -or $Keeper -or $Skills -or $Audit -or $ForceOnlineWU -or $ForceWSUSWU -or $CleanWUBackup -or $RepairWindows -or $CleanWinSxS -or $InstallWinget -or $UpdateVeeam -or $VeeamAvExclusions -or $UpdateOnly)) {
-    $with = @('Gui', 'Keeper', 'Skills', 'Audit', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'InstallWinget', 'UpdateVeeam', 'VeeamAvExclusions', 'UpdateOnly' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" }) -join ', '
+if ($MultiClientMode -and ($Gui -or $Keeper -or $Skills -or $Audit -or $ForceOnlineWU -or $ForceWSUSWU -or $CleanWUBackup -or $RepairWindows -or $CleanWinSxS -or $InstallWinget -or $UpdateVeeam -or $VeeamAvExclusions -or $CommvaultAvExclusions -or $UpdateOnly)) {
+    $with = @('Gui', 'Keeper', 'Skills', 'Audit', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'InstallWinget', 'UpdateVeeam', 'VeeamAvExclusions', 'CommvaultAvExclusions', 'UpdateOnly' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" }) -join ', '
     throw "-MultiClientMode goes with the report (alone, or with -DryRun, -DebugLog, -Only, -Choose or -OutRTF) and with -Configure, not with $with."
 }
-if ($OutRTF -and ($Gui -or $Keeper -or $Skills -or $Audit -or $ForceOnlineWU -or $ForceWSUSWU -or $CleanWUBackup -or $RepairWindows -or $CleanWinSxS -or $InstallWinget -or $UpdateVeeam -or $VeeamAvExclusions -or $UpdateOnly -or $Configure)) {
-    $with = @('Gui', 'Keeper', 'Skills', 'Audit', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'InstallWinget', 'UpdateVeeam', 'VeeamAvExclusions', 'UpdateOnly', 'Configure' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" }) -join ', '
+if ($OutRTF -and ($Gui -or $Keeper -or $Skills -or $Audit -or $ForceOnlineWU -or $ForceWSUSWU -or $CleanWUBackup -or $RepairWindows -or $CleanWinSxS -or $InstallWinget -or $UpdateVeeam -or $VeeamAvExclusions -or $CommvaultAvExclusions -or $UpdateOnly -or $Configure)) {
+    $with = @('Gui', 'Keeper', 'Skills', 'Audit', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'InstallWinget', 'UpdateVeeam', 'VeeamAvExclusions', 'CommvaultAvExclusions', 'UpdateOnly', 'Configure' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" }) -join ', '
     throw "-OutRTF goes with the report (alone, or with -DryRun, -DebugLog, -Only, -Choose or -MultiClientMode), not with $with."
 }
 # -Gui opens a window: the Script Manager, or with -Keeper or -Audit their own. With another run, one of the two was
 # left out without a word (-DebugLog -Gui ran the report, no window): said instead, before anything is downloaded.
 if ($Gui -and -not ($Keeper -or $Audit)) {
-    $with = @('Configure', 'DryRun', 'DebugLog', 'Only', 'Choose', 'Skills', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'InstallWinget', 'UpdateVeeam', 'VeeamAvExclusions', 'UpdateOnly' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" })
+    $with = @('Configure', 'DryRun', 'DebugLog', 'Only', 'Choose', 'Skills', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'InstallWinget', 'UpdateVeeam', 'VeeamAvExclusions', 'CommvaultAvExclusions', 'UpdateOnly' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" })
     if ($with.Count -gt 0) {
         throw "-Gui and $($with -join ', ') don't go together: -Gui only opens the Script Manager (Report with debug log, Sample report, Configure client and the tools are there), the other runs without it. Give one of them; -AutoClean goes with either."
     }
@@ -306,7 +325,8 @@ if (-not $PSCommandPath) {
 
     # Without parameters (or with -InstallPath only), it opens the Script Manager. With others, e.g.
     # & ([scriptblock]::Create((irm .../Start.ps1))) -DebugLog -AutoClean, it runs as .\Start.ps1 would with them.
-    # They reach the new process in a file it deletes at once, so a switch, a list or a credential stays what it is.
+    # They reach the new process in a file it deletes at once (-ParameterFile), so a switch, a list or a credential
+    # stays what it is. Started as a file, not as an encoded command, which security software often refuses.
     $forward = @{ Owner = $Owner; Repository = $Repository; Branch = $Branch }
     foreach ($name in @($PSBoundParameters.Keys | Where-Object { $_ -notin 'Owner', 'Repository', 'Branch', 'InstallPath' })) {
         $value = $PSBoundParameters[$name]
@@ -320,8 +340,17 @@ if (-not $PSCommandPath) {
     }
     $forwardPath = Join-Path ([System.IO.Path]::GetTempPath()) "MOSE-start-$([guid]::NewGuid().ToString('N')).xml"
     $forward | Export-Clixml -LiteralPath $forwardPath
-    $command = "`$p = Import-Clixml -LiteralPath '$($forwardPath -replace "'", "''")'; Remove-Item -LiteralPath '$($forwardPath -replace "'", "''")' -Force; & '$($startPath -replace "'", "''")' @p"
-    & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -EncodedCommand ([Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($command)))
+    try {
+        & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File $startPath -ParameterFile $forwardPath
+    }
+    catch {
+        # A security product may still refuse a new PowerShell ("Access is denied"): Start.ps1 runs in this one, its
+        # execution policy set for this PowerShell only.
+        Remove-Item -LiteralPath $forwardPath -Force -ErrorAction SilentlyContinue
+        Write-Warning "A new PowerShell could not be started ($("$($_.Exception.Message)".Trim())): Start.ps1 runs in this one."
+        Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+        & $startPath @forward
+    }
     return
 }
 
@@ -552,6 +581,8 @@ elseif (-not $Quiet) {
     Write-Host "                           version (-TargetVersion newest: a new major version too), downloaded and checked" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -VeeamAvExclusions  As administrator, on a Veeam server: check the antivirus exclusions Veeam" -ForegroundColor DarkGray
     Write-Host "                           needs (KB1999) and add the missing ones to Microsoft Defender, after a confirmation" -ForegroundColor DarkGray
+    Write-Host "  .\Start.ps1 -CommvaultAvExclusions  As administrator, on a Commvault server: the same for the exclusions" -ForegroundColor DarkGray
+    Write-Host "                           Commvault lists (CommServe, MediaAgent, client)" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -RepairWindows -Silent  Any of these tools without a question: it checks, then fixes what it can" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -Audit     Audit a client's network, AD, servers, Microsoft 365 and domains (opens the audit window)" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -Audit -Console  The same in the terminal instead of the window" -ForegroundColor DarkGray
@@ -998,6 +1029,11 @@ try {
 
     if ($VeeamAvExclusions) {
         & (Join-Path $PSScriptRoot "Set-VeeamAvExclusions.ps1") -Silent:$Silent
+        return
+    }
+
+    if ($CommvaultAvExclusions) {
+        & (Join-Path $PSScriptRoot "Set-CommvaultAvExclusions.ps1") -Silent:$Silent
         return
     }
 

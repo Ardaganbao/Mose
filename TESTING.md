@@ -78,6 +78,15 @@ What no test on one computer can show. Tick each item, note what went wrong in t
 - [ ] `-ManagedServers` from the backup server: its Windows proxies and repositories found (`Get-VBRServer -Type Windows`) and set over WinRM, each with its repository folders.
 - [ ] A server with ESET, Sophos or SentinelOne: named, and its list file right for that console.
 
+## Commvault antivirus exclusions
+
+`Set-CommvaultAvExclusions.ps1` was tested on 2026-12-15 against Commvault's "Antivirus Exclusions for Windows" (11.44), with Commvault's registry, services and products and Microsoft Defender stood in, and its folders real ones (24 checks): a CommServe and MediaAgent found by its services; its version; the install path above `ContentStore`; an Index Cache and an Updates Cache moved, read from the registry; Job Results inside the install folder not listed twice; a disk library and a deduplication database found on a "volume", not one 5 folders deep nor one under `Windows`; the programs as `ContentStore\Base\*` and the console's Java as process exclusions; a process exclusion one folder above not counted; other security software named; `-AnalyzeOnly`, `-Silent`, the list saved, the exit codes; a computer without Commvault. The registry value names Commvault uses are guessed from their name (`dGALAXYHOME`, `...INDEXCACHE...`, `...JOBRESULT...`): what only real servers can show:
+
+- [ ] `-AnalyzeOnly` on a CommServe: the roles and version right, the install folder (`dGALAXYHOME`), the Updates Cache and the DR backup folder found or said.
+- [ ] `-AnalyzeOnly` on a MediaAgent: its Index Cache, its disk libraries (`CV_MAGNETIC`) and deduplication databases (`CV_SIDB`) found, also on a mount point, in a few seconds.
+- [ ] The exclusions added to Defender: the process exclusion `...\ContentStore\Base\*` shown in `Get-MpPreference` (`ExclusionProcess`), and backups no slower than before.
+- [ ] A client only (File System agent): only the install folders and the programs.
+
 ## Script Manager
 
 The tools' options window was tested on 2026-12-15 with the real `Manager.ps1` and the real tools, each window opened off-screen, its fields set and its **Run** button clicked (42 checks): every tool's window opens; the options read from each `param()` and its help; a switch, a yes/no (`-DeepReset` at No gives `-DeepReset:$false`), a number (refused when it is not one), a text with a quote, a list; a credential not settable; **Other**; a list entry's options preset (`Update-Veeam.ps1 -Diagnose`); **Silent tools**; Cancel; a report still run without a window. The options it gave were bound by a copy of each tool's `param()`. The way tools are run was tested on a tool that keeps its own transcript: each `Write-Host` line and each error once in that transcript (they were twice), the same lines in the Script Manager's output as before, and its window in its colors (✓ and é included). What only use shows:
@@ -85,12 +94,17 @@ The tools' options window was tested on 2026-12-15 with the real `Manager.ps1` a
 - [ ] The options window on a real screen and its scaling: readable, and it scrolls when a tool has many options.
 - [ ] `Force-Online-WU.ps1` with **-DeepReset** at No: it updates without resetting the cache (no new `SoftwareDistribution.bak_*` folder).
 - [ ] A tool's own log after a run from the Script Manager (`C:\ProgramData\WU-Force-Online\`, `C:\ProgramData\MOSE\Update-Veeam\`): each line once; its window in colors while it runs.
+- [ ] On a server whose security software refused `-EncodedCommand` ("Access is denied"): the Script Manager's tools start (they now run from a script file in the temporary folder), and a refusal says "PowerShell could not be started" instead of an error window.
+- [ ] **Audit.ps1 -Gui** on a computer without the audit scripts: they are downloaded, then its options window opens, and **Run** opens the audit window.
+
+Also tested on 2026-12-15 (52 checks with the other options window checks, 14 of the way tools run): the audit as a tool, its options' help from `HelpMessage`, `-DeviceLogin` (DontShow) hidden, `-Skip` typed with commas and its choices in its help; a tool of the `Audit` group not here yet downloaded first with `Start.ps1 -Audit -UpdateOnly`, then started; the tools run from a file, deleted when they end, not an encoded command.
 
 ## Clean up after a run, and the one-liner's parameters
 
 `Start.ps1 -AutoClean` was tested on 2026-12-15 in a folder laid out as an install (every file of `updater.config.json`, the settings, a token, caches, results and files that are not MOSE's), with the temporary folder and ProgramData redirected (22 checks): `-Gui` waiting for a script the Script Manager started, then only `Start.ps1`, the results and the other files left; the temporary files of a stopped run and a kept Veeam ISO deleted, the Veeam logs kept; a report written by the run kept; a failing run cleaned too; nothing deleted without `-AutoClean` or in a git clone; `-UpdateOnly` refused. The one-liner's parameters were forwarded to the installed `Start.ps1` (its real `param()`): none (the Script Manager), report options, a `[bool]` `$false`, a credential and a list, and its parameters file deleted. The search of Windows Update searched again after 0x80244010 was tested with a stand-in searcher (8 checks: again until it succeeds, at most 10 times, not for another error or a download). What only a real run shows:
 
 - [ ] The one-liner with `-DebugLog -AutoClean` on a client's server: the report and its debug log left with `Start.ps1`, and the next `.\Start.ps1` runs the report without asking for the configuration again.
+- [ ] The one-liner on the server whose security software refused it ("Access is denied", 2026-12-15): `Start.ps1` now started as a file with `-ParameterFile`, or else in the one-liner's PowerShell (tested with a PowerShell that can't be started: 23 checks with the clean-up ones).
 - [ ] `Force-Online-WU.ps1` after a reset on a computer that got 0x80244010: it searches again by itself and finds the updates.
 - [ ] A download that gets nothing (a server whose firewall stops the download servers): after 5 minutes, the cause named (a server not reachable, the proxy or a disabled service), and no "No active Delivery Optimization download or upload jobs" lines. Tested on 2026-12-15 on one computer (the servers reached) and with a proxy, a WSUS server and a disabled service stood in (9 checks).
 
