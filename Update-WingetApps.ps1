@@ -165,6 +165,57 @@ function Test-AppMatch($Package, [string[]]$Patterns) {
     return $false
 }
 
+# A version winget can't tell (Unknown), and a name that ends with the new version ("wkhtmltox 0.12.6-1" for
+# 0.12.6-1): that version is installed, and updating it would install it again.
+function Test-NameShowsVersion($Package) {
+    return "$($Package.Version)" -notmatch '\d' -and "$($Package.Available)" -match '\d' -and
+        "$($Package.Name)" -match "(^|[\s_-])v?$([regex]::Escape("$($Package.Available)"))$"
+}
+
+# What winget said of a failed installer, in any language: its exit code (the line that ends with ": 1") and its log.
+function Get-InstallerDetail([string[]]$Lines) {
+    $code = ''
+    $log = ''
+    foreach ($line in @($Lines | Where-Object { $_ })) {
+        if ($line -match '([A-Za-z]:\\[^"<>|*?]*?\.(log|txt))\s*$') { $log = $Matches[1] }
+        elseif ($line -match ':\s*(-?\d+|0x[0-9A-Fa-f]+)\s*$') { $code = $Matches[1] }
+    }
+    return @(@(if ($code) { "its exit code: $code" }) + @(if ($log) { "its log: $log" })) -join ', '
+}
+
+# The programs of an application that are running, found by the name of its main program (its icon's in Programs
+# and Features, else the .exe files of its folder): those of another installation of it too, e.g. VS Code installed
+# for every user and for one user, whose setup refuses while either runs.
+function Get-RunningApp($Package) {
+    $name = "$($Package.Name)".Trim()
+    # A long name, cut by winget: its beginning.
+    $cut = $name -match '(\u2026|\.\.\.)$'
+    $prefix = $name -replace '(\u2026|\.\.\.)$', ''
+    $entries = @(Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+        Where-Object { $display = "$($_.DisplayName)"; $display -and ($display -eq $name -or ($cut -and $prefix -and $display.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase))) })
+    if (-not $entries.Count) { return @() }
+    $entry = @($entries | Where-Object { "$($_.DisplayVersion)" -eq "$($Package.Version)" }) + $entries | Select-Object -First 1
+    $folder = "$($entry.InstallLocation)".Trim().Trim('"').TrimEnd('\')
+    $programs = @()
+    $icon = ("$($entry.DisplayIcon)" -replace ',\s*-?\d+\s*$', '').Trim().Trim('"')
+    if ($icon -match '\.exe$') {
+        $programs += [IO.Path]::GetFileNameWithoutExtension($icon)
+        if (-not $folder) { $folder = Split-Path -Parent $icon }
+    }
+    elseif ($folder -and (Test-Path -LiteralPath $folder -PathType Container)) {
+        $programs += @(Get-ChildItem -LiteralPath $folder -Filter '*.exe' -File -ErrorAction SilentlyContinue | Where-Object { $_.BaseName -notmatch '^(unins|uninst|update|setup|install)' } | ForEach-Object { $_.BaseName })
+    }
+    $running = @()
+    foreach ($program in @($programs | Select-Object -Unique)) {
+        $processes = @(Get-Process -Name $program -ErrorAction SilentlyContinue)
+        if (-not $processes.Count) { continue }
+        $paths = @($processes | ForEach-Object { $_.Path } | Where-Object { $_ } | Select-Object -Unique)
+        $other = @($paths | Where-Object { $folder -and -not $_.StartsWith("$folder\", [StringComparison]::OrdinalIgnoreCase) })
+        $running += "$program.exe is running$(if ($paths.Count) { " ($(Split-Path -Parent $paths[0])$(if ($other.Count -eq $paths.Count) { ', another installation of it' }))" })"
+    }
+    return $running
+}
+
 # The numbers typed (1,3-5) among 1..$Count, or $null when the answer is not that.
 function ConvertFrom-NumberList([string]$Text, [int]$Count) {
     $numbers = @()
@@ -238,14 +289,15 @@ function Update-WingetApps {
         return 0
     }
 
-    $chosen = @(if ($Id) { $all | Where-Object { Test-AppMatch $_ $Id } } else { $all | Where-Object { -not $_.Explicit } })
+    $chosen = @(if ($Id) { $all | Where-Object { Test-AppMatch $_ $Id } } else { $all | Where-Object { -not $_.Explicit -and -not (Test-NameShowsVersion $_) } })
     if ($Exclude) { $chosen = @($chosen | Where-Object { -not (Test-AppMatch $_ $Exclude) }) }
     for ($i = 0; $i -lt $all.Count; $i++) {
         $package = $all[$i]
         $why = @()
         if ($package.Explicit) { $why += 'updated only when named' }
+        elseif (-not $Id -and (Test-NameShowsVersion $package)) { $why += "its name says $($package.Available) is installed: updated only when named" }
         if ($Exclude -and (Test-AppMatch $package $Exclude)) { $why += 'excluded' }
-        elseif ($chosen -notcontains $package) { $why += 'not asked for' }
+        elseif (-not $why.Count -and $chosen -notcontains $package) { $why += 'not asked for' }
         $line = "  [$($i + 1)] $($package.Name)  $($package.Id)  $($package.Version) -> $($package.Available)$(if ($package.Source) { "  ($($package.Source))" })$(if ($why) { "  - $($why -join ', ')" })"
         if ($why) { Write-Info $line } else { Write-Host $line }
     }
@@ -294,8 +346,17 @@ function Update-WingetApps {
         }
         # A failure: with what winget said about it (the installer's own error code...).
         if ($known[0] -eq 'Failed') {
-            $said = @($run.Lines | Where-Object { (Test-WingetLine $_) -and $_ -match 'fail|error|cannot|denied|mismatch|not match|not found' }) | Select-Object -Last 1
-            if ($said) { $text = "$text (winget: $($said.Trim()))" }
+            $detail = if ($hex -eq '0x8A150006') { Get-InstallerDetail @($run.Lines | Where-Object { Test-WingetLine $_ }) } else { '' }
+            if ($detail) { $text = "$text ($detail)" }
+            else {
+                $said = @($run.Lines | Where-Object { (Test-WingetLine $_) -and $_ -match 'fail|error|cannot|denied|mismatch|not match|not found' }) | Select-Object -Last 1
+                if ($said) { $text = "$text (winget: $($said.Trim()))" }
+            }
+            # The usual reason an installer fails: the application runs, maybe another installation of it.
+            if ($hex -in '0x8A150006', '0x8A150101', '0x8A150103', '0x8A150111') {
+                $running = @(Get-RunningApp $package)
+                if ($running.Count) { $text = "$text. $($running -join '; '): close it, then run this again" }
+            }
         }
         $result = [pscustomobject]@{ Package = $package; Outcome = $known[0]; Text = $text; Code = $hex }
         $results += $result
