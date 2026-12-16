@@ -39,8 +39,17 @@
 
 .PARAMETER Diagnose
     Why the last installation failed: Veeam's result file, the errors in the setup's logs, the Veeam services,
-    PowerShell 7 and Windows' events. Nothing is downloaded, installed or changed. Shown, and written with the setup's
-    logs to a zip file in C:\ProgramData\MOSE\Update-Veeam. Done by itself after an installation that failed.
+    PowerShell 7 and Windows' events. Nothing is downloaded, installed or changed, except PowerShell 7 when it does
+    not start and its repair is accepted after the diagnosis (see -RepairPowerShell; not asked with -Silent). Shown,
+    and written with the setup's logs to a zip file in C:\ProgramData\MOSE\Update-Veeam. Done by itself after an
+    installation that failed.
+
+.PARAMETER RepairPowerShell
+    Repairs PowerShell 7, which the Veeam PowerShell module of Veeam 13 needs, when it does not start (a file of it
+    missing or damaged, e.g. Newtonsoft.Json.dll): Windows Installer puts its files back (msiexec /fa), else the MSI
+    of the same version is downloaded from GitHub (PowerShell/PowerShell), its Microsoft signature checked, and
+    installed over it. Only that is done (with -Diagnose: after the diagnosis), without a question. Without it, the
+    repair is offered by -Diagnose and before an update of Veeam 13 (not with -Silent).
 
 .PARAMETER SkipConfigurationBackup
     No configuration backup before the installation.
@@ -87,6 +96,8 @@ param(
 
     [switch]$Diagnose,
 
+    [switch]$RepairPowerShell,
+
     [switch]$SkipConfigurationBackup,
 
     [switch]$KeepDownload,
@@ -104,6 +115,8 @@ param(
 # -DisableJobs, or accepted when asked: the jobs are disabled for the installation, then enabled again.
 $script:HandleJobs = [bool]$DisableJobs
 $script:JobsDisabled = $false
+# Set by the diagnosis: PowerShell 7 does not work, and Veeam needs it.
+$script:PowerShell7Broken = $false
 
 function Write-Stage($msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
 function Write-Info($msg) { Write-Host "[*] $msg" -ForegroundColor Gray }
@@ -148,27 +161,226 @@ function Get-VeeamProducts {
         Where-Object { "$($_.DisplayName)" -match '^Veeam' } | ForEach-Object { [pscustomobject]@{ Name = "$($_.DisplayName)"; Version = "$($_.DisplayVersion)" } })
 }
 
+# Starts a pwsh.exe once: the version it gives, or the Problem when it does not start.
+function Test-PowerShell7Start([string]$Path) {
+    # What a damaged one writes as errors is read here, and must not stop this.
+    $ErrorActionPreference = 'Continue'
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return [pscustomobject]@{ Version = $null; Problem = 'is missing' } }
+    $text = ''
+    try { $text = @(& $Path -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()' 2>&1 | ForEach-Object { "$_" }) -join "`n" }
+    catch { $text = $_.Exception.Message }
+    if ($text -match '(?m)^\s*(\d+\.\d+\.\d+)(-\S+)?\s*$') { return [pscustomobject]@{ Version = [version]$Matches[1]; Problem = '' } }
+    if ($text -match "Could not load file or assembly '([^',]+)") { return [pscustomobject]@{ Version = $null; Problem = "crashes as it starts, its file $($Matches[1]).dll is missing or damaged" } }
+    return [pscustomobject]@{ Version = $null; Problem = 'does not start' }
+}
+
 # A PowerShell 7 that works, for Veeam 13's module. Each one found is started once before it is used: an installation
 # can be damaged (one of its files missing) and crash as it starts. Throws with the reason when none works.
 function Find-PowerShell7([version]$Required) {
-    # What a damaged one writes as errors is read here, and must not stop this.
-    $ErrorActionPreference = 'Continue'
     $found = @(@(Get-Command -Name 'pwsh.exe' -All -ErrorAction SilentlyContinue | ForEach-Object { $_.Source }) + (Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe') |
         Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -Unique)
     if ($found.Count -eq 0) { throw "The Veeam PowerShell module needs PowerShell $Required, which is not installed here." }
     $problems = @()
     foreach ($path in $found) {
-        $text = ''
-        try { $text = @(& $path -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()' 2>&1 | ForEach-Object { "$_" }) -join "`n" }
-        catch { $text = $_.Exception.Message }
-        if ($text -match '(?m)^\s*(\d+\.\d+\.\d+)(-\S+)?\s*$') {
-            if ([version]$Matches[1] -ge $Required) { return $path }
-            $problems += "$path is PowerShell $($Matches[1]), and $Required or later is needed"
+        $start = Test-PowerShell7Start $path
+        if ($start.Version) {
+            if ($start.Version -ge $Required) { return $path }
+            $problems += "$path is PowerShell $($start.Version), and $Required or later is needed"
         }
-        elseif ($text -match "Could not load file or assembly '([^',]+)") { $problems += "$path crashes as it starts, its file $($Matches[1]).dll is missing or damaged" }
-        else { $problems += "$path does not start" }
+        else { $problems += "$path $($start.Problem)" }
     }
-    throw "The Veeam PowerShell module needs PowerShell 7, which does not work here: $($problems -join '; '). Repair or reinstall PowerShell 7, then run this again."
+    throw "The Veeam PowerShell module needs PowerShell 7, which does not work here: $($problems -join '; ').$(if (-not $RepairPowerShell) { ' .\Update-Veeam.ps1 -RepairPowerShell repairs it.' })"
+}
+
+# The PowerShell 7 installed with its MSI (Programs and Features): name, version, product code, folder, pwsh.exe, and
+# the MSI to download for it (x64, x86 or arm64).
+function Get-PowerShell7Install {
+    $views = @(
+        @{ Key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'; Root = $env:ProgramFiles; Arch = $(if ("$env:PROCESSOR_ARCHITEW6432$env:PROCESSOR_ARCHITECTURE" -match 'ARM64') { 'arm64' } else { 'x64' }) },
+        @{ Key = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'; Root = ${env:ProgramFiles(x86)}; Arch = 'x86' }
+    )
+    foreach ($view in $views) {
+        foreach ($entry in @(Get-ItemProperty -Path $view.Key -ErrorAction SilentlyContinue | Where-Object { "$($_.DisplayName)" -match '^PowerShell 7' })) {
+            $folder = "$($entry.InstallLocation)".Trim().TrimEnd('\')
+            if (-not $folder) { $folder = Join-Path $view.Root "PowerShell\$(if ("$($entry.DisplayName)" -match 'preview') { '7-preview' } else { '7' })" }
+            [pscustomobject]@{
+                Name        = "$($entry.DisplayName)"
+                Version     = $(if ("$($entry.DisplayVersion)" -match '^(\d+\.\d+\.\d+)') { $Matches[1] } else { '' })
+                ProductCode = $(if ("$($entry.PSChildName)" -match '^\{[0-9A-Fa-f-]{36}\}$') { "$($entry.PSChildName)" } else { '' })
+                Folder      = $folder
+                Exe         = (Join-Path $folder 'pwsh.exe')
+                Arch        = $view.Arch
+            }
+        }
+    }
+}
+
+# The files of a PowerShell 7 folder that it needs to start and that are not there: those its pwsh.deps.json lists
+# (the .NET assemblies it loads, Newtonsoft.Json.dll among them) and a few it cannot start without.
+function Get-PowerShell7MissingFiles([string]$Folder) {
+    if (-not (Test-Path -LiteralPath $Folder -PathType Container)) { return @('the whole folder') }
+    $names = @('pwsh.dll', 'pwsh.deps.json', 'hostfxr.dll', 'hostpolicy.dll', 'coreclr.dll', 'System.Management.Automation.dll', 'Newtonsoft.Json.dll')
+    try {
+        $deps = [IO.File]::ReadAllText((Join-Path $Folder 'pwsh.deps.json')) | ConvertFrom-Json
+        foreach ($target in @($deps.targets.PSObject.Properties)) {
+            foreach ($library in @($target.Value.PSObject.Properties)) {
+                foreach ($kind in 'runtime', 'native') {
+                    $assets = $library.Value.$kind
+                    if ($assets) { $names += @($assets.PSObject.Properties | ForEach-Object { Split-Path -Leaf $_.Name }) }
+                }
+            }
+        }
+    }
+    catch { }
+    $present = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($file in @(Get-ChildItem -LiteralPath $Folder -File -Recurse -ErrorAction SilentlyContinue)) { [void]$present.Add($file.Name) }
+    return @($names | Select-Object -Unique | Where-Object { -not $present.Contains($_) })
+}
+
+# What Microsoft Defender removed from a folder: when, the threat, the file.
+function Get-DefenderRemovals([string]$Folder) {
+    try {
+        $threats = @{}
+        foreach ($threat in @(Get-MpThreat -ErrorAction Stop)) { $threats["$($threat.ThreatID)"] = "$($threat.ThreatName)" }
+        foreach ($detection in @(Get-MpThreatDetection -ErrorAction Stop)) {
+            foreach ($resource in @($detection.Resources)) {
+                if ("$resource".IndexOf("$($Folder.TrimEnd('\'))\", [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                    "$($detection.InitialDetectionTime), $($threats["$($detection.ThreatID)"]): $("$resource" -replace '^\w+:_', '')"
+                }
+            }
+        }
+    }
+    catch { }
+}
+
+# What is wrong with a PowerShell 7 installation, as lines: whether it starts, its files missing, what Defender removed.
+function Get-PowerShell7Details([object]$Install) {
+    $start = Test-PowerShell7Start $Install.Exe
+    "$($Install.Name) $($Install.Version) in $($Install.Folder)$(if (-not $Install.ProductCode) { ' (not installed with its MSI)' }): $(if ($start.Version) { "starts, $($start.Version)" } else { $start.Problem })"
+    $missing = @(Get-PowerShell7MissingFiles $Install.Folder)
+    if ($missing.Count) { "  $($missing.Count) of its files missing: $(@($missing | Select-Object -First 10) -join ', ')$(if ($missing.Count -gt 10) { '...' })" }
+    foreach ($removal in @(Get-DefenderRemovals $Install.Folder)) { "  Microsoft Defender removed: $removal" }
+}
+
+# Runs msiexec and waits for it: its exit code.
+function Invoke-Msiexec([string[]]$Arguments) {
+    return (Start-Process -FilePath (Join-Path $env:windir 'System32\msiexec.exe') -ArgumentList $Arguments -Wait -PassThru).ExitCode
+}
+$script:MsiErrors = @{
+    1603 = 'a fatal error during the installation (see its log)'
+    1605 = 'it is not installed any more'
+    1612 = "the copy of its MSI that Windows keeps is gone"
+    1618 = 'another installation is running: try again once it has ended'
+}
+function Get-MsiMeaning($Code) {
+    if ($null -ne $Code -and $script:MsiErrors.ContainsKey([int]$Code)) { return ", $($script:MsiErrors[[int]$Code])" }
+    return ''
+}
+
+# Repairs a PowerShell 7 installed with its MSI. Windows Installer puts its files back from the copy of the MSI it keeps
+# (msiexec /fa); when that fails, the MSI of the same version is downloaded from GitHub (PowerShell/PowerShell), its
+# Microsoft signature checked, and installed over it. Returns $true when it starts afterwards.
+function Repair-PowerShell7([string]$LogFolder, [object]$Install) {
+    Write-Stage "Repairing $($Install.Name) $($Install.Version) ($($Install.Folder))"
+    $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+    if ($Install.ProductCode) {
+        $log = Join-Path $LogFolder "PowerShell7-repair_$stamp.log"
+        Write-Info "Windows Installer puts its files back (msiexec /fa $($Install.ProductCode)). Its log: $log"
+        $code = Invoke-Msiexec @('/fa', $Install.ProductCode, '/qn', '/norestart', '/l*v', "`"$log`"")
+        $start = Test-PowerShell7Start $Install.Exe
+        if ($start.Version) {
+            Write-Ok "Repaired: PowerShell $($start.Version) starts again.$(if ($code -eq 3010) { ' Windows Installer asks for a restart.' })"
+            return $true
+        }
+        Write-Warn "Not repaired by Windows Installer: exit code $code$(Get-MsiMeaning $code); pwsh.exe $($start.Problem)."
+    }
+    if (-not $Install.Version) {
+        Write-Warn "Its version is not known: install PowerShell 7.4 again from https://github.com/PowerShell/PowerShell/releases"
+        return $false
+    }
+
+    # The MSI of the same version, from GitHub.
+    $msiName = "PowerShell-$($Install.Version)-win-$($Install.Arch).msi"
+    $url = "https://github.com/PowerShell/PowerShell/releases/download/v$($Install.Version)/$msiName"
+    $msi = Join-Path $DownloadFolder $msiName
+    if (-not (Test-Path -LiteralPath $msi -PathType Leaf)) {
+        Write-Info "Downloading $url"
+        $size = [long]0
+        try { $size = Get-RemoteSize $url }
+        catch {
+            $webError = $_.Exception
+            while ($webError -and -not ($webError -is [Net.WebException])) { $webError = $webError.InnerException }
+            if ($webError -and $webError.Response -and [int]$webError.Response.StatusCode -eq 404) {
+                Write-Warn "GitHub has no $msiName. Install PowerShell 7.4 again from https://github.com/PowerShell/PowerShell/releases"
+                return $false
+            }
+        }
+        try { Save-VeeamDownload -Url $url -Path $msi -Size $size }
+        catch {
+            Write-Warn "$($_.Exception.Message) Without Internet here: download $msiName elsewhere, put it in $DownloadFolder, then run this again."
+            return $false
+        }
+    }
+    else { Write-Info "Using $msi, already here." }
+    $signature = Get-AuthenticodeSignature -LiteralPath $msi
+    if ("$($signature.Status)" -ne 'Valid' -or "$($signature.SignerCertificate.Subject)" -notmatch 'O=Microsoft Corporation') {
+        Remove-Item -LiteralPath $msi -Force -ErrorAction SilentlyContinue
+        Write-Warn "$msiName is not signed by Microsoft (signature: $($signature.Status)): deleted, nothing installed."
+        return $false
+    }
+    Write-Ok "$msiName is signed by Microsoft."
+    $log = Join-Path $LogFolder "PowerShell7-reinstall_$stamp.log"
+    $arguments = @('/i', "`"$msi`"")
+    # Installed with its MSI: every file put back, and Windows' copy of the MSI replaced by this one.
+    if ($Install.ProductCode) { $arguments += 'REINSTALL=ALL', 'REINSTALLMODE=vamus' }
+    $arguments += '/qn', '/norestart', '/l*v', "`"$log`""
+    Write-Info "Installing it over the damaged one (msiexec $($arguments[0]) $msiName$(if ($Install.ProductCode) { ' REINSTALL=ALL' })). Its log: $log"
+    $code = Invoke-Msiexec $arguments
+    $start = Test-PowerShell7Start $Install.Exe
+    if ($start.Version) {
+        Write-Ok "Repaired: PowerShell $($start.Version) starts again.$(if ($code -eq 3010) { ' Windows Installer asks for a restart.' })"
+        Remove-Item -LiteralPath $msi -Force -ErrorAction SilentlyContinue
+        return $true
+    }
+    Write-Warn "Still damaged: msiexec ended with $code$(Get-MsiMeaning $code); pwsh.exe $($start.Problem). See $log"
+    return $false
+}
+
+# PowerShell 7 does not work: its MSI installations that do not start, repaired, asked first unless -RepairPowerShell.
+# Returns $true when a PowerShell 7 works afterwards.
+function Invoke-PowerShell7Repair([string]$LogFolder) {
+    $broken = @(Get-PowerShell7Install | Where-Object { -not (Test-PowerShell7Start $_.Exe).Version })
+    if ($broken.Count -eq 0) {
+        Write-Info 'No PowerShell 7 installed with its MSI to repair here: install PowerShell 7.4, the version Veeam 13 needs, from https://github.com/PowerShell/PowerShell/releases (PowerShell-7.4.x-win-x64.msi).'
+        return $false
+    }
+    $names = @($broken | ForEach-Object { "$($_.Name) $($_.Version)" }) -join ', '
+    if (-not $RepairPowerShell -and -not (Read-YesNo "Repair $names now (Windows Installer puts its files back, else its MSI is downloaded from GitHub)?")) {
+        Write-Info 'Not repaired. .\Update-Veeam.ps1 -RepairPowerShell repairs it.'
+        return $false
+    }
+    foreach ($install in $broken) { [void](Repair-PowerShell7 -LogFolder $LogFolder -Install $install) }
+    try {
+        Write-Ok "PowerShell 7 works now: $(Find-PowerShell7 -Required ([version]'7.0'))"
+        foreach ($install in $broken) {
+            if (@(Get-DefenderRemovals $install.Folder).Count) { Write-Warn "Microsoft Defender had removed files of $($install.Name): if it removes them again, restore them in Windows Security (Protection history) and ask why it flags them." }
+        }
+        return $true
+    }
+    catch {
+        Write-Warn "PowerShell 7 still does not work. Install it again from https://github.com/PowerShell/PowerShell/releases (7.4, the version Veeam 13 needs), or read the msiexec logs in $LogFolder."
+        return $false
+    }
+}
+
+# Whether PowerShell 7 works, for Veeam 13's module. When it does not: what is wrong with it, and its repair (asked
+# first unless -RepairPowerShell; with -Silent or -AnalyzeOnly only said). Returns $true when it works.
+function Confirm-PowerShell7([string]$LogFolder) {
+    try { Write-Ok "PowerShell 7 works: $(Find-PowerShell7 -Required ([version]'7.0'))"; return $true }
+    catch { Write-Warn $_.Exception.Message }
+    foreach ($install in @(Get-PowerShell7Install)) { foreach ($line in @(Get-PowerShell7Details $install)) { Write-Info $line } }
+    if (-not $RepairPowerShell -and ($Silent -or $AnalyzeOnly)) { return $false }
+    return Invoke-PowerShell7Repair -LogFolder $LogFolder
 }
 
 # The Veeam PowerShell module's manifest, and the PowerShell it needs: PowerShell 7 for Veeam 13.
@@ -891,7 +1103,13 @@ function Invoke-Diagnosis([string]$LogFolder, [string]$Stamp) {
     catch {
         # Only Veeam 13 and later need it.
         if ($build -and ([version]"$build").Major -lt 13) { Add-Report Info 'No PowerShell 7 that works here: this Veeam version does not need it.' }
-        else { Add-Report Warn $_.Exception.Message; $findings.Add($_.Exception.Message) }
+        else {
+            $problem = $_.Exception.Message
+            Add-Report Warn $problem
+            foreach ($install in @(Get-PowerShell7Install)) { foreach ($line in @(Get-PowerShell7Details $install)) { Add-Report Line $line } }
+            $findings.Add($problem)
+            $script:PowerShell7Broken = $true
+        }
     }
     $pending = @(Get-PendingRestart)
     if ($pending.Count -gt 0) { Add-Report Warn "Windows waits for a restart: $($pending -join ', ')."; $findings.Add('Windows waits for a restart: restart the server, then install again.') }
@@ -985,6 +1203,8 @@ function Invoke-VeeamUpdate([string]$LogFolder, [string]$Stamp) {
     if (-not $installedText) { throw 'The version of Veeam Backup & Replication installed here could not be read.' }
     $installed = [version]$installedText
     Write-Info "Installed: Veeam Backup & Replication $installed."
+    # Its module needs PowerShell 7 from Veeam 13 on: for the configuration backup and the jobs.
+    if ($installed.Major -ge 13) { [void](Confirm-PowerShell7 -LogFolder $LogFolder) }
     if ($LicenseFile -and -not (Test-Path -LiteralPath $LicenseFile -PathType Leaf)) { throw "-LicenseFile: $LicenseFile is not a file." }
 
     # The file given, and the build its name says (VeeamBackup&Replication_13.2.0.193_20261126.iso).
@@ -1350,7 +1570,16 @@ if ($MyInvocation.InvocationName -ne '.') {
                 Write-Warn "$($stillDisabled.Count) Veeam job(s) disabled by an earlier run of this script are still disabled: $(@($stillDisabled | ForEach-Object { $_.Name }) -join ', '). Run this script without -Diagnose (it enables them first), or enable them in the console."
             }
             $null = Invoke-Diagnosis -LogFolder $logs -Stamp $runStamp
+            # Offered after it: the diagnosis itself changes nothing.
+            if ($script:PowerShell7Broken -and ($RepairPowerShell -or -not $Silent)) {
+                Write-Stage 'PowerShell 7 does not start: its repair'
+                [void](Invoke-PowerShell7Repair -LogFolder $logs)
+            }
             $exitCode = 0
+        }
+        elseif ($RepairPowerShell) {
+            Write-Stage 'PowerShell 7, which the Veeam PowerShell module of Veeam 13 needs'
+            $exitCode = if (Confirm-PowerShell7 -LogFolder $logs) { 0 } else { 1 }
         }
         else { $exitCode = @(Invoke-VeeamUpdate -LogFolder $logs -Stamp $runStamp)[-1] }
     }

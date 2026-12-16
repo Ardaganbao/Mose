@@ -59,7 +59,7 @@ What no test on one computer can show. Tick each item, note what went wrong in t
 
 ## Update Veeam
 
-`Update-Veeam.ps1` was tested on 2026-12-11 with Veeam's real KB pages (KB2680, KB4696, KB4738) and with Veeam, the download and the installer stood in: the file chosen, the checks, the answer file, the order of the steps and the exit codes (93 checks), the diagnosis of a failed run on the log of a real one, and a download interrupted then resumed from a local web server. `-DisableJobs` was tested on 2026-12-16 with Veeam's job cmdlets stood in (25 checks): the jobs listed with their flags, the file written before anything is disabled, only those jobs enabled again, Veeam still starting, a run stopped halfway, the wait, the question before stopping, a module that does not work. What only a real Veeam server can show:
+`Update-Veeam.ps1` was tested on 2026-12-11 with Veeam's real KB pages (KB2680, KB4696, KB4738) and with Veeam, the download and the installer stood in: the file chosen, the checks, the answer file, the order of the steps and the exit codes (93 checks), the diagnosis of a failed run on the log of a real one, and a download interrupted then resumed from a local web server. `-DisableJobs` was tested on 2026-12-16 with Veeam's job cmdlets stood in (25 checks): the jobs listed with their flags, the file written before anything is disabled, only those jobs enabled again, Veeam still starting, a run stopped halfway, the wait, the question before stopping, a module that does not work. `-RepairPowerShell` was tested the same day with `pwsh.exe`, msiexec and the download stood in (39 checks; the MSI's address checked on GitHub): the crash read, the files missing from `pwsh.deps.json`, what Defender removed, `msiexec /fa`, then the MSI downloaded, its signature, and installed over it, the question. What only a real Veeam server can show:
 
 - [ ] `-AnalyzeOnly` on a 12.3.2 server and on a 13.x server: the build read, the target and the file named are right.
 - [ ] A 12.3.2 patch (.exe) installed with `-Silent`: the configuration backup ran first (its result read), the build after it is the new one, the components upgraded.
@@ -69,6 +69,7 @@ What no test on one computer can show. Tick each item, note what went wrong in t
 - [ ] `-DisableJobs` on a 13.x server: the jobs listed are those of the console, of every kind (backup, copy, agent, SureBackup, tape...); the enabled ones are disabled and written to `disabled-jobs.json`; a running one ends, or is stopped after `-JobWaitMinutes`; the setup installs; the same jobs are enabled again after it, and a job disabled before stays disabled.
 - [ ] `-DisableJobs` run stopped during the installation (window closed): the next run enables the jobs first, and `-Diagnose` names them meanwhile.
 - [ ] `-Diagnose` after a failed run: the cause comes first, and the zip file holds the setup's logs.
+- [ ] `-RepairPowerShell` on the server whose PowerShell 7 crashes (Newtonsoft.Json.dll): the files missing named, `msiexec /fa` puts them back (or the MSI of the same version is downloaded and installed over it), `pwsh` starts again, and `-AnalyzeOnly` then names the running jobs.
 - [ ] A server without Internet: the file given with `-IsoPath`.
 
 ## Veeam antivirus exclusions
