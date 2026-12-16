@@ -27,6 +27,12 @@
     The KMS host to activate with (kms01.contoso.local, or kms01:1688), set on this computer before the activation.
     auto: the setting is cleared, and the KMS host is found in DNS again (_vlmcs._tcp).
 
+.PARAMETER Phone
+    Phone activation, for a computer with no way to reach Microsoft's servers: it shows the Installation ID to read
+    to Microsoft's automated activation line (slui.exe 4 gives the number for the country), and takes the Confirmation
+    ID the line reads back, then deposits it. Microsoft returns the Confirmation ID; this script never computes it.
+    With -ProductKey, the key is installed first. With -AnalyzeOnly, only the Installation ID is shown.
+
 .PARAMETER Silent
     Asks nothing: fixes what it can as answering yes would (a licensing service started again, the firmware's key
     installed when it fits, the activation), never asks for a key. For the Script Manager's Silent tick box, a
@@ -42,6 +48,8 @@ param(
     [string]$ProductKey,
 
     [string]$KmsServer,
+
+    [switch]$Phone,
 
     [switch]$Silent
 )
@@ -551,6 +559,106 @@ function Invoke-WindowsActivation {
     return 1
 }
 
+# Digits grouped (001234...: 001-234-...), for reading an Installation ID over the phone.
+function Format-DigitGroups([string]$Digits, [int]$Group = 6) {
+    $parts = @()
+    for ($i = 0; $i -lt $Digits.Length; $i += $Group) {
+        $parts += $Digits.Substring($i, [Math]::Min($Group, $Digits.Length - $i))
+    }
+    return $parts -join '-'
+}
+
+# The Confirmation ID Microsoft's activation line reads back, typed (48 digits in 8 groups of 6; spaces and dashes
+# ignored). '' when nothing is typed, or it is not 48 digits after three tries.
+function Read-ConfirmationId {
+    for ($try = 1; $try -le 3; $try++) {
+        $typed = "$(Read-Host -Prompt 'Confirmation ID from Microsoft (48 digits; Enter to stop)')".Trim()
+        if (-not $typed) { return '' }
+        $digits = $typed -replace '\D', ''
+        if ($digits.Length -eq 48) { return $digits }
+        Write-Warn "That is $($digits.Length) digit(s); the Confirmation ID is 48 digits, in 8 groups of 6."
+    }
+    return ''
+}
+
+# Phone activation: the Installation ID is read to Microsoft's automated line, which reads back a Confirmation ID;
+# this deposits that ID (DepositOfflineConfirmationId). Microsoft returns the Confirmation ID: this never computes it,
+# so it activates only what Microsoft's line confirms. For a computer that cannot reach Microsoft's servers.
+function Invoke-PhoneActivation {
+    if (-not (Test-IsAdmin)) { Write-Warn 'Run this as administrator for phone activation.'; return 1 }
+
+    if ($ProductKey) {
+        $key = ConvertTo-ProductKey $ProductKey
+        if (-not $key) { Write-Warn '-ProductKey: give a key as XXXXX-XXXXX-XXXXX-XXXXX-XXXXX.'; return 1 }
+        if (-not (Install-ProductKey $key)) { return 1 }
+    }
+
+    Write-Stage 'Phone activation of Windows'
+    $windows = @(Get-LicenceProducts $script:WindowsAppId | Where-Object { -not $_.LicenseIsAddon }) | Select-Object -First 1
+    if (-not $windows) {
+        Write-Warn 'No product key is installed for Windows: install one first (-ProductKey, a retail or MAK key), then phone activation.'
+        return 1
+    }
+    Write-Info "Licence: $($windows.Name), $(Get-Channel $windows), key ...$($windows.PartialProductKey)."
+    if ([int]$windows.LicenseStatus -eq 1) {
+        Write-Ok 'Windows is already activated: phone activation is not needed.'
+        return 0
+    }
+
+    $installationId = "$($windows.OfflineInstallationId)".Trim()
+    if (-not $installationId) {
+        Write-Warn 'This product gives no Installation ID for phone activation: a KMS client key activates against a KMS host, not by phone. Install a retail or MAK key with -ProductKey for phone activation.'
+        return 1
+    }
+
+    Write-Info "Call Microsoft's automated activation line, read it the Installation ID below, and it reads back a Confirmation ID."
+    Write-Info "The number for this country: run  slui.exe 4  (it opens the phone activation wizard and shows the number), or ask Microsoft Volume Licensing support."
+    Write-Host ""
+    Write-Host "    Installation ID (read this to Microsoft):" -ForegroundColor White
+    Write-Host "    $(Format-DigitGroups $installationId)" -ForegroundColor White
+    Write-Host ""
+
+    if ($AnalyzeOnly) {
+        Write-Info "Run without -AnalyzeOnly to enter the Confirmation ID Microsoft reads back. Or enter it by hand:  slmgr.vbs /atp <ConfirmationID>"
+        return $(if ([int]$windows.LicenseStatus -eq 1) { 0 } else { 1 })
+    }
+    if ($Silent) {
+        Write-Warn 'Phone activation needs someone to call Microsoft: it cannot run with -Silent. The Installation ID is above.'
+        return 1
+    }
+
+    if (Read-YesNo 'Open the Windows phone activation wizard (slui.exe 4) to get the number, or to enter the Confirmation ID there instead?') {
+        try { Start-Process -FilePath (Join-Path $env:windir 'System32\slui.exe') -ArgumentList '4' } catch { Write-Warn "slui.exe could not be opened: $($_.Exception.Message)" }
+        Write-Info 'The wizard is open: follow it there, or enter the Confirmation ID here once Microsoft gives it.'
+    }
+
+    $confirmation = Read-ConfirmationId
+    if (-not $confirmation) {
+        Write-Info "No Confirmation ID entered. When Microsoft gives it, run this again, or enter it by hand:  slmgr.vbs /atp <ConfirmationID>"
+        Write-Info "The Installation ID (also  slmgr.vbs /dti ):  $installationId"
+        return 1
+    }
+
+    Write-Info "Depositing the Confirmation ID $(Format-DigitGroups $confirmation)..."
+    try {
+        [void](Invoke-CimMethod -InputObject $windows -MethodName DepositOfflineConfirmationId -Arguments @{ InstallationId = $installationId; ConfirmationId = $confirmation } -ErrorAction Stop)
+        $service = Get-LicensingService
+        if ($service) { [void](Invoke-CimMethod -InputObject $service -MethodName RefreshLicenseStatus -ErrorAction SilentlyContinue) }
+    }
+    catch {
+        Write-Warn "The Confirmation ID was not accepted: $(Format-Failure $_). Check that you read Microsoft the right Installation ID, and typed the Confirmation ID it gave back for it."
+        return 1
+    }
+
+    $after = @(Get-LicenceProducts $script:WindowsAppId | Where-Object { -not $_.LicenseIsAddon }) | Select-Object -First 1
+    if ($after -and [int]$after.LicenseStatus -eq 1) {
+        Write-Ok "Windows is activated ($(Get-Channel $after), key ...$($after.PartialProductKey))."
+        return 0
+    }
+    Write-Warn "The Confirmation ID was deposited, but Windows is $(if ($after) { Get-StatusText $after } else { 'in a state that could not be read' })."
+    return 1
+}
+
 # The log of this run, in C:\ProgramData\MOSE\<tool>: its transcript, opened in Notepad when it ends, unless -Silent
 # (or nobody is at this computer: a remote session, a scheduled task).
 function Start-ToolLog([string]$Name) {
@@ -570,7 +678,7 @@ if ($MyInvocation.InvocationName -ne '.') {
     $exitCode = 1
     try {
         $ErrorActionPreference = 'Stop'
-        $exitCode = @(Invoke-WindowsActivation)[-1]
+        $exitCode = if ($Phone) { @(Invoke-PhoneActivation)[-1] } else { @(Invoke-WindowsActivation)[-1] }
     }
     catch {
         # Said in the log before it closes.
