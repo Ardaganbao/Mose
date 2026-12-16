@@ -4,7 +4,8 @@
 
 .PARAMETER WsusServer
     FQDN or URL host of the WSUS server (without scheme). Not given: asked, with the WSUS server this computer is
-    set to proposed (with -Silent, that one is taken, with its port and HTTPS).
+    set to proposed (with -Silent, that one is taken, with its port and HTTPS). The Script Manager's options window
+    fills it in, with its port, HTTPS and target group.
 
 .PARAMETER Port
     Port for WSUS (default 8530 for HTTP, 8531 for HTTPS).
@@ -64,8 +65,44 @@ param(
 
     [string]$TargetVersion,
 
-    [switch]$Silent
+    [switch]$Silent,
+
+    # Set by the Script Manager: only says what this computer is set to (its WSUS server, port, HTTPS and target
+    # group), to propose it in the options window. Changes nothing, and needs no administrator.
+    [Parameter(DontShow)]
+    [switch]$ProposedOptions
 )
+
+# The WSUS server this computer is set to (http://wsus01:8530): its address, name, port (80 or 443 when the address
+# has none) and HTTPS, and its target group when one is on; else $null.
+function Get-ConfiguredWsusServer {
+    $policy = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' -ErrorAction SilentlyContinue
+    $url = if ($policy -and $policy.PSObject.Properties['WUServer']) { "$($policy.WUServer)".Trim() } else { '' }
+    if ($url -notmatch '^(?<scheme>https?)://(?<name>[^/:\s]+)(?::(?<port>\d+))?') { return $null }
+    $name = $Matches['name']
+    $ssl = $Matches['scheme'] -eq 'https'
+    $port = if ($Matches['port']) { [int]$Matches['port'] } elseif ($ssl) { 443 } else { 80 }
+    $group = ''
+    if ($policy.PSObject.Properties['TargetGroupEnabled'] -and "$($policy.TargetGroupEnabled)" -eq '1' -and $policy.PSObject.Properties['TargetGroup']) {
+        $group = "$($policy.TargetGroup)".Trim()
+    }
+    [pscustomobject]@{ Url = $url; Name = $name; Port = $port; Ssl = $ssl; TargetGroup = $group }
+}
+
+# For the Script Manager's options window: what this computer is set to, proposed there.
+if ($ProposedOptions) {
+    Set-StrictMode -Off
+    $configured = Get-ConfiguredWsusServer
+    if (-not $configured) {
+        return [pscustomobject]@{ Options = @{}; Note = 'This computer is set to no WSUS server.' }
+    }
+    $options = [ordered]@{ WsusServer = $configured.Name; Port = $configured.Port; UseSsl = $configured.Ssl }
+    if ($configured.TargetGroup) { $options.TargetGroup = $configured.TargetGroup }
+    return [pscustomobject]@{
+        Options = $options
+        Note    = "This computer is set to the WSUS server $($configured.Url)$(if ($configured.TargetGroup) { ", target group $($configured.TargetGroup)" }): proposed below."
+    }
+}
 
 # region Helpers
 function Assert-Admin {
@@ -96,13 +133,6 @@ function Start-UpdateTask($name) {
 $readinessScript = if ($PSScriptRoot) { Join-Path $PSScriptRoot 'Test-UpgradeReadiness.ps1' } else { '' }
 if ($readinessScript -and (Test-Path -LiteralPath $readinessScript)) { . $readinessScript -Silent:$Silent }
 
-# The WSUS server this computer is set to (http://wsus01:8530): its name, port and HTTPS, else $null.
-function Get-ConfiguredWsusServer {
-    $url = "$((Get-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' -Name WUServer -ErrorAction SilentlyContinue).WUServer)"
-    if ($url -notmatch '^\s*(?<scheme>https?)://(?<name>[^/:\s]+)(?::(?<port>\d+))?') { return $null }
-    [pscustomobject]@{ Url = $url.Trim(); Name = $Matches['name']; Port = $(if ($Matches['port']) { [int]$Matches['port'] } else { 0 }); Ssl = $Matches['scheme'] -eq 'https' }
-}
-
 # The update of a new version of Windows ("Windows 11, version 25H2", "Feature update to Windows 10, version 22H2"):
 # only the chosen target installs one.
 function Test-WindowsUpgrade($Update) { return "$($Update.Title)" -match 'Windows \d{2}, version \d{2}H[12]' }
@@ -123,6 +153,9 @@ if ($NoReboot -and $ForceReboot) { throw "-ForceReboot and -NoReboot don't go to
 # The WSUS server: -WsusServer, else the one this computer is set to, taken with -Silent and proposed otherwise.
 if (-not $WsusServer) {
     $configured = Get-ConfiguredWsusServer
+    if ($configured) {
+        Write-Info "This computer is set to the WSUS server $($configured.Url)$(if ($configured.TargetGroup) { ", target group $($configured.TargetGroup)" })."
+    }
     $answer = ''
     if (-not $Silent) {
         $answer = "$(Read-Host -Prompt "WSUS server, without http://$(if ($configured) { " (Enter: $($configured.Name), as now)" })")".Trim() -replace '^https?://', '' -replace '[/\s]+$', ''

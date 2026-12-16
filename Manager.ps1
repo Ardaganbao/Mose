@@ -314,7 +314,8 @@ function Get-ToolOptions {
         [string]$Path
     )
 
-    $result = [pscustomobject]@{ Synopsis = ""; Options = @() }
+    # CanPropose: the tool has a hidden -ProposedOptions that says what this computer is set to (see Show-ToolOptions).
+    $result = [pscustomobject]@{ Synopsis = ""; Options = @(); CanPropose = $false }
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
         return $result
     }
@@ -362,6 +363,9 @@ function Get-ToolOptions {
             }
         }
         if ($hidden) {
+            if ($name -eq "ProposedOptions" -and $type -eq [switch]) {
+                $result.CanPropose = $true
+            }
             continue
         }
 
@@ -545,6 +549,26 @@ function Show-ToolOptions {
         $preset.Values["Silent"] = $true
     }
 
+    # A tool can propose what this computer is set to (Force-WSUS-Client.ps1: its WSUS server), read by the tool
+    # with -ProposedOptions without changing anything: it fills the fields the list entry left empty, and says so.
+    $proposedNote = ""
+    if ($info.CanPropose) {
+        try {
+            $proposal = & $Path -ProposedOptions | Select-Object -Last 1
+            if ($proposal -and $proposal.PSObject.Properties["Options"]) {
+                $proposedNote = "$($proposal.Note)"
+                foreach ($key in @($proposal.Options.Keys)) {
+                    if (-not $preset.Values.ContainsKey($key) -and @($options | Where-Object { $_.Name -eq $key }).Count -gt 0) {
+                        $preset.Values[$key] = $proposal.Options[$key]
+                    }
+                }
+            }
+        }
+        catch {
+            $proposedNote = ""
+        }
+    }
+
     $dialog = New-Object System.Windows.Forms.Form
     $dialog.Text = "Run $File"
     $dialog.Font = $form.Font
@@ -567,6 +591,9 @@ function Show-ToolOptions {
     $dialog.Controls.Add($layout)
 
     $aboutText = if ($info.Synopsis) { $info.Synopsis } else { $File }
+    if ($proposedNote) {
+        $aboutText += "`r`n`r`n$proposedNote"
+    }
     if ($silentBox.Checked -and -not $hasSilent) {
         $aboutText += "`r`n`r`n$File has no -Silent: it runs as usual, with its questions."
     }
