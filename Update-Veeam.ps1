@@ -48,6 +48,18 @@
 .PARAMETER KeepDownload
     Keeps the downloaded file after a successful installation (it is deleted by default).
 
+.PARAMETER DisableJobs
+    Right before the installation, disables the Veeam jobs that are enabled (backup, replication, backup copy, agent,
+    tape, SureBackup, plug-in, CDP), waits for the running ones to end (then stops them, see -JobWaitMinutes),
+    installs, then enables the same jobs again, also when the installation fails. The jobs it disables are written
+    first to C:\ProgramData\MOSE\Update-Veeam\disabled-jobs.json: a run that stops halfway leaves them disabled, and
+    the next run of this script enables them again. Without it, the script offers it when jobs are running (not with
+    -Silent). Needs the Veeam PowerShell module (PowerShell 7 for Veeam 13), which enables them again.
+
+.PARAMETER JobWaitMinutes
+    With -DisableJobs: how long the running jobs may take to end before they are stopped (default 30; 0 stops them
+    at once). Without -Silent, the script asks before stopping them.
+
 .PARAMETER Force
     Goes on when Veeam jobs are running, when Windows waits for a restart, or when Enterprise Manager is on this
     server. The setup of an ISO still refuses to install while a job runs or a restart is pending.
@@ -79,10 +91,19 @@ param(
 
     [switch]$KeepDownload,
 
+    [switch]$DisableJobs,
+
+    [ValidateRange(0, 1440)]
+    [int]$JobWaitMinutes = 30,
+
     [switch]$Force,
 
     [switch]$Silent
 )
+
+# -DisableJobs, or accepted when asked: the jobs are disabled for the installation, then enabled again.
+$script:HandleJobs = [bool]$DisableJobs
+$script:JobsDisabled = $false
 
 function Write-Stage($msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
 function Write-Info($msg) { Write-Host "[*] $msg" -ForegroundColor Gray }
@@ -263,6 +284,248 @@ function Confirm-NoVeeamJob([string]$LogFolder, [string]$Kind) {
         if ($Silent) { return $false }
         if (-not (Read-YesNo 'Look at the jobs again (y once none runs, N to stop here)?')) { return $false }
     }
+}
+
+# ---- The jobs disabled for the installation, then enabled again (-DisableJobs) ----
+
+# The kinds of Veeam jobs and their cmdlets: kind, Get, Disable, Enable, Stop. The specific ones first: Get-VBRJob
+# lists some of them too, and each job is kept under the first kind that lists it.
+$script:VeeamJobKinds = @'
+$kinds = @(
+    @('Backup copy', 'Get-VBRBackupCopyJob', 'Disable-VBRBackupCopyJob', 'Enable-VBRBackupCopyJob', 'Stop-VBRBackupCopyJob'),
+    @('Agent backup', 'Get-VBRComputerBackupJob', 'Disable-VBRComputerBackupJob', 'Enable-VBRComputerBackupJob', 'Stop-VBRComputerBackupJob'),
+    @('Agent backup copy', 'Get-VBRComputerBackupCopyJob', 'Disable-VBRComputerBackupCopyJob', 'Enable-VBRComputerBackupCopyJob', ''),
+    @('SureBackup', 'Get-VBRSureBackupJob', 'Disable-VBRSureBackupJob', 'Enable-VBRSureBackupJob', 'Stop-VBRSureBackupJob'),
+    @('Plug-in', 'Get-VBRPluginJob', 'Disable-VBRPluginJob', 'Enable-VBRPluginJob', ''),
+    @('CDP policy', 'Get-VBRCDPPolicy', 'Disable-VBRCDPPolicy', 'Enable-VBRCDPPolicy', ''),
+    @('Tape', 'Get-VBRTapeJob', 'Disable-VBRJob', 'Enable-VBRJob', 'Stop-VBRJob'),
+    @('Backup or replication', 'Get-VBRJob', 'Disable-VBRJob', 'Enable-VBRJob', 'Stop-VBRJob')
+)
+# A flag of a job (enabled, running), under the names its kind gives it: $null when it has none of them.
+function Get-MoseFlag($Job, [string[]]$Names) {
+    foreach ($name in $Names) {
+        $property = $Job.PSObject.Properties[$name]
+        if ($property -and $property.Value -is [bool]) { return $property.Value }
+    }
+    return $null
+}
+'@
+
+# Every Veeam job: Kind, Id, Name, Enabled and Running ($null when its kind does not say). Throws when the Veeam
+# module does not work here: this script could not enable them again either.
+function Get-VeeamJobList([string]$LogFolder) {
+    $lines = @(Invoke-VeeamModule -LogFolder $LogFolder -Name 'JobList' -Body ($script:VeeamJobKinds + @'
+
+$seen = @{}
+foreach ($kind in $kinds) {
+    if (-not (Get-Command $kind[1] -ErrorAction SilentlyContinue)) { continue }
+    $jobs = @(try { & $kind[1] -WarningAction SilentlyContinue } catch { })
+    foreach ($job in $jobs) {
+        $id = "$($job.Id)"
+        if (-not $id -or $seen.ContainsKey($id)) { continue }
+        $seen[$id] = $true
+        $enabled = Get-MoseFlag $job 'IsScheduleEnabled', 'JobEnabled', 'IsEnabled', 'Enabled'
+        $running = Get-MoseFlag $job 'IsRunning'
+        "MOSE-JOB:$($kind[0])|$id|$enabled|$running|$($job.Name)"
+    }
+}
+'MOSE-END'
+'@))
+    if ($lines -notcontains 'MOSE-END') {
+        throw "the Veeam module did not answer: $(@($lines | Where-Object { $_ -notmatch '^MOSE-' -and $_.Trim() }) | Select-Object -First 1)"
+    }
+    foreach ($line in @($lines | Where-Object { $_ -match '^MOSE-JOB:' })) {
+        $parts = ($line -replace '^MOSE-JOB:', '') -split '\|', 5
+        [pscustomobject]@{
+            Kind    = $parts[0]
+            Id      = $parts[1]
+            Enabled = $(if ($parts[2]) { $parts[2] -eq 'True' } else { $null })
+            Running = $(if ($parts[3]) { $parts[3] -eq 'True' } else { $null })
+            Name    = $parts[4]
+        }
+    }
+}
+
+# Disables, enables or stops jobs (Kind, Id), each with the cmdlet of its kind, given the job by the parameter that
+# takes it. Returns Done (ids) and Failed (id: error). Throws when Veeam does not answer.
+function Invoke-VeeamJobAction([string]$LogFolder, [string]$Action, [object[]]$Jobs) {
+    $index = @{ Disable = 2; Enable = 3; Stop = 4 }[$Action]
+    $wanted = (@($Jobs) | ForEach-Object { "'" + ("$($_.Kind)|$($_.Id)" -replace "'", "''") + "'" }) -join ', '
+    $body = $script:VeeamJobKinds + @"
+
+`$wanted = @($wanted)
+foreach (`$kind in `$kinds) {
+    `$ids = @(`$wanted | Where-Object { `$_.StartsWith(`$kind[0] + '|') } | ForEach-Object { `$_.Substring(`$kind[0].Length + 1) })
+    if (-not `$ids.Count) { continue }
+    `$command = `$kind[$index]
+    if (-not `$command -or -not (Get-Command `$kind[1] -ErrorAction SilentlyContinue) -or -not (Get-Command `$command -ErrorAction SilentlyContinue)) {
+        foreach (`$id in `$ids) { "MOSE-FAIL:`$id|no cmdlet to $($Action.ToLowerInvariant()) a `$(`$kind[0]) job here" }
+        continue
+    }
+    `$parameters = @((Get-Command `$command).Parameters.Values)
+    foreach (`$job in @(& `$kind[1] -WarningAction SilentlyContinue | Where-Object { `$ids -contains "`$(`$_.Id)" })) {
+        try {
+            `$parameter = `$parameters | Where-Object { `$type = `$_.ParameterType; if (`$type.IsArray) { `$type = `$type.GetElementType() }; `$type -ne [object] -and `$type.IsInstanceOfType(`$job) } | Select-Object -First 1
+            if (-not `$parameter) { throw "`$command takes no `$(`$job.GetType().Name)" }
+            `$splat = @{ `$parameter.Name = `$job }
+            & `$command @splat -ErrorAction Stop -WarningAction SilentlyContinue | Out-Null
+            "MOSE-DONE:`$(`$job.Id)"
+        }
+        catch { "MOSE-FAIL:`$(`$job.Id)|`$(`$_.Exception.Message)" }
+    }
+}
+'MOSE-END'
+"@
+    $lines = @(Invoke-VeeamModule -LogFolder $LogFolder -Name "Jobs$Action" -Body $body)
+    if ($lines -notcontains 'MOSE-END') {
+        throw "Veeam did not answer: $(@($lines | Where-Object { $_ -notmatch '^MOSE-' -and $_.Trim() }) | Select-Object -First 1)"
+    }
+    $failed = @{}
+    foreach ($line in @($lines | Where-Object { $_ -match '^MOSE-FAIL:' })) {
+        $parts = ($line -replace '^MOSE-FAIL:', '') -split '\|', 2
+        $failed[$parts[0]] = $parts[1]
+    }
+    return [pscustomobject]@{ Done = @($lines | Where-Object { $_ -match '^MOSE-DONE:' } | ForEach-Object { $_ -replace '^MOSE-DONE:', '' }); Failed = $failed }
+}
+
+# The file of the jobs this script disabled, written before it disables them: a run that stops halfway leaves them
+# disabled, and the next one enables them again.
+function Get-DisabledJobsFile([string]$LogFolder) { return Join-Path $LogFolder 'disabled-jobs.json' }
+
+function Read-DisabledJobs([string]$LogFolder) {
+    $path = Get-DisabledJobsFile $LogFolder
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return @() }
+    # Inner parentheses: Windows PowerShell returns a JSON array as one object.
+    return @((Get-Content -LiteralPath $path -Raw | ConvertFrom-Json))
+}
+
+function Save-DisabledJobs([string]$LogFolder, [object[]]$Jobs) {
+    $path = Get-DisabledJobsFile $LogFolder
+    if (-not @($Jobs).Count) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue; return }
+    ConvertTo-Json -InputObject @($Jobs | Select-Object -Property Kind, Id, Name, Since) | Set-Content -LiteralPath $path -Encoding UTF8
+}
+
+# The jobs this script disabled (this run, or an earlier one that stopped halfway), enabled again. After an upgrade,
+# Veeam may still be starting: tried again every 30 seconds for 5 minutes. Returns $true when all are enabled.
+function Restore-VeeamJobs([string]$LogFolder) {
+    $left = @(Read-DisabledJobs $LogFolder)
+    if (-not $left.Count) { $script:JobsDisabled = $false; return $true }
+    Write-Stage "Enabling again the $($left.Count) Veeam job(s) disabled for the installation"
+    for ($attempt = 1; $attempt -le 10; $attempt++) {
+        try {
+            $result = Invoke-VeeamJobAction -LogFolder $LogFolder -Action Enable -Jobs $left
+            foreach ($job in $left) {
+                if ($result.Done -contains $job.Id) { Write-Ok "Enabled again: $($job.Name) ($($job.Kind))" }
+                elseif ($result.Failed.ContainsKey($job.Id)) { Write-Warn "Not enabled again: $($job.Name) ($($job.Kind)): $($result.Failed[$job.Id])" }
+                else { Write-Warn "Not found any more, left out: $($job.Name) ($($job.Kind))" }
+            }
+            $left = @($left | Where-Object { $result.Failed.ContainsKey($_.Id) })
+            break
+        }
+        catch {
+            if ($attempt -eq 10) { Write-Warn "Veeam does not answer: $($_.Exception.Message)"; break }
+            Write-Info "Veeam does not answer yet ($($_.Exception.Message.TrimEnd('.'))): trying again in 30 seconds."
+            Start-Sleep -Seconds 30
+        }
+    }
+    Save-DisabledJobs $LogFolder $left
+    if ($left.Count) {
+        Write-Warn "Still disabled: $(@($left | ForEach-Object { $_.Name }) -join ', '). Enable them in the Veeam console, or run this script again: it enables them first."
+        return $false
+    }
+    $script:JobsDisabled = $false
+    return $true
+}
+
+# -DisableJobs, right before the installation: the enabled jobs written to the file, then disabled; the running ones
+# end, or are stopped after -JobWaitMinutes (asked first, unless -Silent). Returns $true when none runs any more.
+function Disable-VeeamJobsForInstall([string]$LogFolder) {
+    try { $jobs = @(Get-VeeamJobList -LogFolder $LogFolder) }
+    catch { Write-Warn "The Veeam jobs can't be disabled by this script: $($_.Exception.Message) $script:JobsAdvice"; return $false }
+    $enabled = @($jobs | Where-Object { $_.Enabled -eq $true })
+    $unknown = @($jobs | Where-Object { $null -eq $_.Enabled })
+    if ($unknown.Count) { Write-Info "Left as they are (whether they are enabled is unknown): $(@($unknown | ForEach-Object { "$($_.Name) ($($_.Kind))" }) -join ', ')." }
+    if ($enabled.Count) {
+        $since = Get-Date -Format 'yyyy-MM-dd HH:mm'
+        $list = @(Read-DisabledJobs $LogFolder)
+        $list += @($enabled | Where-Object { @($list | ForEach-Object { $_.Id }) -notcontains $_.Id } | ForEach-Object { [pscustomobject]@{ Kind = $_.Kind; Id = $_.Id; Name = $_.Name; Since = $since } })
+        Save-DisabledJobs $LogFolder $list
+        $script:JobsDisabled = $true
+        Write-Stage "Disabling the $($enabled.Count) enabled Veeam job(s) for the installation (enabled again after it)"
+        try {
+            $result = Invoke-VeeamJobAction -LogFolder $LogFolder -Action Disable -Jobs $enabled
+            foreach ($job in $enabled) {
+                if ($result.Done -contains $job.Id) { Write-Info "Disabled: $($job.Name) ($($job.Kind))" }
+                else { Write-Warn "Not disabled: $($job.Name) ($($job.Kind))$(if ($result.Failed.ContainsKey($job.Id)) { ": $($result.Failed[$job.Id])" })" }
+            }
+        }
+        catch { Write-Warn "The jobs could not be disabled: $($_.Exception.Message)"; return $false }
+    }
+    else {
+        Write-Info 'No Veeam job is enabled.'
+    }
+
+    # The running ones end, or are stopped.
+    $deadline = (Get-Date).AddMinutes([math]::Max(0, $JobWaitMinutes))
+    while ($true) {
+        $running = @(Get-VeeamRunningJobs -LogFolder $LogFolder)
+        if (-not $running.Count) { Write-Ok 'No Veeam job is running.'; return $true }
+        if ((Get-Date) -ge $deadline) { break }
+        Write-Info "Still running: $($running -join ', '). Looking again in a minute (until $($deadline.ToString('HH:mm')), -JobWaitMinutes)."
+        Start-Sleep -Seconds 60
+    }
+    $stop = if ($Silent) { $true } else { Read-YesNo "Still running: $($running -join ', '). Stop them (once enabled again, they run at their next schedule)?" }
+    if (-not $stop) { return $false }
+    $names = @($running | ForEach-Object { $_ -replace '\s\([^()]*\)$', '' })
+    $toStop = @($jobs | Where-Object { $names -contains $_.Name })
+    if ($toStop.Count) {
+        Write-Stage "Stopping $($toStop.Count) Veeam job(s)"
+        try {
+            $result = Invoke-VeeamJobAction -LogFolder $LogFolder -Action Stop -Jobs $toStop
+            foreach ($job in $toStop) {
+                if ($result.Done -contains $job.Id) { Write-Info "Stopped: $($job.Name)" } else { Write-Warn "Not stopped: $($job.Name)$(if ($result.Failed.ContainsKey($job.Id)) { ": $($result.Failed[$job.Id])" })" }
+            }
+        }
+        catch { Write-Warn "The jobs could not be stopped: $($_.Exception.Message)" }
+    }
+    for ($i = 0; $i -lt 10; $i++) {
+        $running = @(Get-VeeamRunningJobs -LogFolder $LogFolder)
+        if (-not $running.Count) { Write-Ok 'No Veeam job is running.'; return $true }
+        Start-Sleep -Seconds 30
+    }
+    Write-Warn "Still running: $($running -join ', '). Stop them in the Veeam console, then run this again."
+    return $false
+}
+
+# Step 2, the jobs. Handled (-DisableJobs, or accepted when asked): whether this script can disable them and enable
+# them again, said; they are disabled right before the installation, so that the backups go on during the download.
+# Not handled: none may run (Confirm-NoVeeamJob), and when some do, disabling them is offered (not with -Silent).
+function Confirm-VeeamJobs([string]$LogFolder, [string]$Kind) {
+    if (-not $script:HandleJobs) {
+        $running = @(Get-VeeamRunningJobs -LogFolder $LogFolder)
+        if (-not $running.Count) { Write-Ok 'No Veeam job is running.'; return $true }
+        if ($AnalyzeOnly -or $Force -or $Silent) {
+            if (-not $Force) { Write-Info 'With -DisableJobs, this script disables the jobs right before the installation and enables the same ones again after it.' }
+            return Confirm-NoVeeamJob -LogFolder $LogFolder -Kind $Kind
+        }
+        Write-Warn "Veeam jobs are running: $($running -join ', '). $(if ($Kind -eq 'Iso') { "Veeam's setup refuses to install while a job runs." } else { 'The patch needs the Veeam services stopped.' })"
+        if (-not (Read-YesNo 'Disable the enabled Veeam jobs right before the installation (the running ones end, or are stopped), and enable the same ones again after it?')) {
+            return Confirm-NoVeeamJob -LogFolder $LogFolder -Kind $Kind
+        }
+        $script:HandleJobs = $true
+    }
+    try {
+        $jobs = @(Get-VeeamJobList -LogFolder $LogFolder)
+    }
+    catch {
+        Write-Warn "The jobs can't be disabled by this script: $($_.Exception.Message)"
+        $script:HandleJobs = $false
+        return Confirm-NoVeeamJob -LogFolder $LogFolder -Kind $Kind
+    }
+    $enabled = @($jobs | Where-Object { $_.Enabled -eq $true })
+    $running = @($jobs | Where-Object { $_.Running -eq $true })
+    Write-Ok "$($jobs.Count) Veeam job(s), $($enabled.Count) enabled$(if ($running.Count) { ", $($running.Count) running" }): disabled right before the installation, then enabled again (-DisableJobs)."
+    return $true
 }
 
 # The size of a file on a web server.
@@ -704,6 +967,14 @@ function Invoke-Diagnosis([string]$LogFolder, [string]$Stamp) {
 # The update itself (see the description at the top). Returns the exit code: 0 when Veeam is up to date or was
 # updated, or nothing was to be done; 1 when it failed or a check stopped it.
 function Invoke-VeeamUpdate([string]$LogFolder, [string]$Stamp) {
+    # Jobs an earlier run disabled for its installation and did not enable again (it stopped halfway): now.
+    $pendingJobs = @(Read-DisabledJobs $LogFolder)
+    if ($pendingJobs.Count) {
+        Write-Warn "$($pendingJobs.Count) Veeam job(s) disabled by an earlier run of this script are still disabled: $(@($pendingJobs | ForEach-Object { $_.Name }) -join ', ')."
+        if ($AnalyzeOnly) { Write-Info 'Run this without -AnalyzeOnly to enable them again (it does so first), or enable them in the Veeam console.' }
+        else { [void](Restore-VeeamJobs -LogFolder $LogFolder) }
+    }
+
     # ---- 1. What is installed, and what to install ----
     Write-Stage 'Step 1: the Veeam build installed here, and the newest one'
     if (-not (Get-Service -Name 'VeeamBackupSvc' -ErrorAction SilentlyContinue)) {
@@ -851,7 +1122,7 @@ function Invoke-VeeamUpdate([string]$LogFolder, [string]$Stamp) {
             $stop = $true
         }
     }
-    if (-not $stop -and -not (Confirm-NoVeeamJob -LogFolder $LogFolder -Kind $kind)) { $stop = $true }
+    if (-not $stop -and -not (Confirm-VeeamJobs -LogFolder $LogFolder -Kind $kind)) { $stop = $true }
     $pending = @(Get-PendingRestart)
     if ($pending.Count -gt 0) {
         Write-Warn "Windows waits for a restart ($($pending -join ', ')): Veeam's setup does not start before it. Restart the server first."
@@ -940,11 +1211,21 @@ function Invoke-VeeamUpdate([string]$LogFolder, [string]$Stamp) {
         }
     }
 
-    # A job may have started during the configuration backup and the download.
-    Write-Info 'Looking at the running jobs again, before the installation.'
-    if (-not (Confirm-NoVeeamJob -LogFolder $LogFolder -Kind $kind)) {
-        Write-Warn "Nothing was installed. The next run uses the file already here: $file"
-        return 1
+    # The jobs disabled now (the backups went on during the download), or none may run: a job may have started
+    # during the configuration backup and the download.
+    if ($script:HandleJobs) {
+        if (-not (Disable-VeeamJobsForInstall -LogFolder $LogFolder)) {
+            [void](Restore-VeeamJobs -LogFolder $LogFolder)
+            Write-Warn "Nothing was installed. The next run uses the file already here: $file"
+            return 1
+        }
+    }
+    else {
+        Write-Info 'Looking at the running jobs again, before the installation.'
+        if (-not (Confirm-NoVeeamJob -LogFolder $LogFolder -Kind $kind)) {
+            Write-Warn "Nothing was installed. The next run uses the file already here: $file"
+            return 1
+        }
     }
 
     # ---- 6. Installation ----
@@ -1003,6 +1284,11 @@ function Invoke-VeeamUpdate([string]$LogFolder, [string]$Stamp) {
         }
     }
 
+    # The jobs disabled for it, enabled again, also when it failed.
+    if ($script:JobsDisabled) {
+        [void](Restore-VeeamJobs -LogFolder $LogFolder)
+    }
+
     # ---- 7. Result ----
     Write-Stage 'Step 6: the build installed now'
     $after = Get-VeeamInstalledBuild
@@ -1059,6 +1345,10 @@ if ($MyInvocation.InvocationName -ne '.') {
     $exitCode = 1
     try {
         if ($Diagnose) {
+            $stillDisabled = @(Read-DisabledJobs $logs)
+            if ($stillDisabled.Count) {
+                Write-Warn "$($stillDisabled.Count) Veeam job(s) disabled by an earlier run of this script are still disabled: $(@($stillDisabled | ForEach-Object { $_.Name }) -join ', '). Run this script without -Diagnose (it enables them first), or enable them in the console."
+            }
             $null = Invoke-Diagnosis -LogFolder $logs -Stamp $runStamp
             $exitCode = 0
         }
@@ -1069,6 +1359,10 @@ if ($MyInvocation.InvocationName -ne '.') {
         $exitCode = 1
     }
     finally {
+        # The jobs disabled for an installation that stopped on an error: enabled again all the same.
+        if ($script:JobsDisabled) {
+            try { if (-not (Restore-VeeamJobs -LogFolder $logs)) { $exitCode = 1 } } catch { Write-Warn "The jobs could not be enabled again: $($_.Exception.Message)" }
+        }
         if ($transcript) { try { Stop-Transcript | Out-Null } catch { } }
     }
     if ($transcript) { Open-ToolLog $logFile }

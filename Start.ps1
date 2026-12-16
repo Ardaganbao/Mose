@@ -164,6 +164,11 @@ param(
     [Parameter()]
     [switch]$UpdateVeeam,
 
+    # With -UpdateVeeam: disable the enabled Veeam jobs right before the installation (the running ones end, or are
+    # stopped), and enable the same ones again after it (Update-Veeam.ps1 -DisableJobs).
+    [Parameter()]
+    [switch]$DisableJobs,
+
     # On a Veeam server: check the antivirus exclusions Veeam needs (KB1999) and add the missing ones to
     # Microsoft Defender after a confirmation (Set-VeeamAvExclusions.ps1), after updating, instead of the report.
     # As administrator.
@@ -272,6 +277,9 @@ foreach ($name in 'ForceReboot', 'NoReboot') {
     if ($PSBoundParameters.ContainsKey($name) -and -not ($ForceOnlineWU -or $ForceWSUSWU)) {
         throw "-$name goes with -ForceOnlineWU or -ForceWSUSWU."
     }
+}
+if ($DisableJobs -and -not $UpdateVeeam) {
+    throw "-DisableJobs goes with -UpdateVeeam."
 }
 if ($PSBoundParameters.ContainsKey('TargetVersion') -and -not ($ForceOnlineWU -or $ForceWSUSWU -or $UpdateVeeam)) {
     throw "-TargetVersion goes with -ForceOnlineWU, -ForceWSUSWU or -UpdateVeeam."
@@ -1181,6 +1189,9 @@ try {
 
     if ($UpdateVeeam) {
         $veeamParameters = @{ Silent = $Silent }
+        if ($DisableJobs) {
+            $veeamParameters.DisableJobs = $true
+        }
         if ($TargetVersion) {
             $veeamParameters.TargetVersion = $TargetVersion
         }
