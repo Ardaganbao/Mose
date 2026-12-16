@@ -27,7 +27,8 @@
         "Update-Veeam.ps1": ["VeeamReleases.ps1"],
         "Set-VeeamAvExclusions.ps1": [],
         "Set-CommvaultAvExclusions.ps1": [],
-        "Update-WingetApps.ps1": ["Install-Winget.ps1"]
+        "Update-WingetApps.ps1": ["Install-Winget.ps1"],
+        "Repair-WindowsActivation.ps1": []
     },
     "Modules": [
         "IDRAC.ps1",
@@ -77,6 +78,7 @@
         "Clean-WinSxS.ps1",
         "Install-Winget.ps1",
         "Update-WingetApps.ps1",
+        "Repair-WindowsActivation.ps1",
         "Update-Veeam.ps1",
         "Update-Veeam.ps1 -Diagnose",
         "Set-VeeamAvExclusions.ps1",

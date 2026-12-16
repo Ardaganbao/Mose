@@ -259,12 +259,324 @@ exit `$code
     Set-ItemStatus -Item $job.Item -Status "Running..."
 }
 
+# ---- The MOSE icon, and the desktop shortcut ----
+
+# The icon drawn at one size: the onIT navy square, a white M, a teal line under it.
+function New-MoseIconImage([int]$Size) {
+    $bitmap = New-Object System.Drawing.Bitmap($Size, $Size, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+    try {
+        $graphics.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $graphics.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
+        $graphics.Clear([System.Drawing.Color]::Transparent)
+        $last = $Size - 1
+        $diameter = [Math]::Max(4, [int]($Size * 0.36))
+        $shape = New-Object System.Drawing.Drawing2D.GraphicsPath
+        $shape.AddArc(0, 0, $diameter, $diameter, 180, 90)
+        $shape.AddArc($last - $diameter, 0, $diameter, $diameter, 270, 90)
+        $shape.AddArc($last - $diameter, $last - $diameter, $diameter, $diameter, 0, 90)
+        $shape.AddArc(0, $last - $diameter, $diameter, $diameter, 90, 90)
+        $shape.CloseFigure()
+        $navy = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(26, 43, 73))
+        $teal = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(0, 190, 190))
+        $graphics.FillPath($navy, $shape)
+        $line = [Math]::Max(1, [int][Math]::Round($Size * 0.09))
+        $graphics.FillRectangle($teal, [int][Math]::Round($Size * 0.2), [int][Math]::Round($Size * 0.8) - $line, [int][Math]::Round($Size * 0.6), $line)
+        $font = New-Object System.Drawing.Font("Segoe UI", [single]($Size * 0.58), [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
+        $format = New-Object System.Drawing.StringFormat
+        $format.Alignment = [System.Drawing.StringAlignment]::Center
+        $format.LineAlignment = [System.Drawing.StringAlignment]::Center
+        $area = New-Object System.Drawing.RectangleF(0, [single](-$Size * 0.04), [single]$Size, [single]($Size * 0.8))
+        $graphics.DrawString("M", $font, [System.Drawing.Brushes]::White, $area, $format)
+        $font.Dispose(); $format.Dispose(); $navy.Dispose(); $teal.Dispose(); $shape.Dispose()
+    }
+    finally {
+        $graphics.Dispose()
+    }
+    return $bitmap
+}
+
+# One image of an .ico file: a 32-bit bitmap (BGRA rows from the bottom, the height doubled for the mask) and its
+# mask, empty, as the alpha channel says what shows.
+function ConvertTo-IconFrame([System.Drawing.Bitmap]$Bitmap) {
+    $size = $Bitmap.Width
+    $data = $Bitmap.LockBits((New-Object System.Drawing.Rectangle(0, 0, $size, $size)), [System.Drawing.Imaging.ImageLockMode]::ReadOnly, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    try {
+        $stride = $data.Stride
+        $pixels = New-Object byte[] ($stride * $size)
+        [Runtime.InteropServices.Marshal]::Copy($data.Scan0, $pixels, 0, $pixels.Length)
+    }
+    finally {
+        $Bitmap.UnlockBits($data)
+    }
+    $stream = New-Object System.IO.MemoryStream
+    $writer = New-Object System.IO.BinaryWriter($stream)
+    foreach ($value in 40, $size, ($size * 2)) { $writer.Write([int]$value) }
+    $writer.Write([int16]1)
+    $writer.Write([int16]32)
+    foreach ($value in 0, ($size * $size * 4), 0, 0, 0, 0) { $writer.Write([int]$value) }
+    for ($row = $size - 1; $row -ge 0; $row--) { $writer.Write($pixels, $row * $stride, $size * 4) }
+    $writer.Write((New-Object byte[] ([int]([Math]::Ceiling($size / 32.0) * 4) * $size)))
+    $writer.Flush()
+    return , $stream.ToArray()
+}
+
+# The MOSE icon as an .ico file, at each size Windows shows (title bar, taskbar, desktop, large icons).
+function New-MoseIconFile([string]$Path) {
+    $sizes = @(16, 20, 24, 32, 40, 48, 64, 256)
+    $frames = @(foreach ($size in $sizes) {
+            $image = New-MoseIconImage $size
+            try { , (ConvertTo-IconFrame $image) } finally { $image.Dispose() }
+        })
+    $stream = New-Object System.IO.MemoryStream
+    $writer = New-Object System.IO.BinaryWriter($stream)
+    $writer.Write([int16]0)
+    $writer.Write([int16]1)
+    $writer.Write([int16]$sizes.Count)
+    $offset = 6 + 16 * $sizes.Count
+    for ($i = 0; $i -lt $sizes.Count; $i++) {
+        $side = if ($sizes[$i] -ge 256) { 0 } else { $sizes[$i] }
+        $writer.Write([byte]$side)
+        $writer.Write([byte]$side)
+        $writer.Write([byte]0)
+        $writer.Write([byte]0)
+        $writer.Write([int16]1)
+        $writer.Write([int16]32)
+        $writer.Write([int]$frames[$i].Length)
+        $writer.Write([int]$offset)
+        $offset += $frames[$i].Length
+    }
+    foreach ($frame in $frames) { $writer.Write([byte[]]$frame) }
+    $writer.Flush()
+    [System.IO.File]::WriteAllBytes($Path, $stream.ToArray())
+}
+
+# MOSE.ico next to the scripts, for the window and the desktop shortcut: made again when this script is newer.
+# Where the folder can't be written, in the temporary folder. $null when it can't be made.
+function Get-MoseIconPath {
+    $path = Join-Path $PSScriptRoot "MOSE.ico"
+    if ((Test-Path -LiteralPath $path -PathType Leaf) -and (Get-Item -LiteralPath $path).LastWriteTime -ge (Get-Item -LiteralPath $PSCommandPath).LastWriteTime) {
+        return $path
+    }
+    foreach ($candidate in @($path, (Join-Path ([System.IO.Path]::GetTempPath()) "MOSE-icon.ico"))) {
+        try {
+            New-MoseIconFile $candidate
+            return $candidate
+        }
+        catch { }
+    }
+    return $null
+}
+
+$script:ShortcutName = "MOSE Script Manager.lnk"
+
+# The desktop folder of a Windows user signed in, read in their registry (loaded while they are signed in).
+function Get-UserDesktop([string]$Sid) {
+    $profilePath = "$((Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$Sid" -ErrorAction SilentlyContinue).ProfileImagePath)"
+    $raw = ""
+    $key = [Microsoft.Win32.Registry]::Users.OpenSubKey("$Sid\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders")
+    if ($key) {
+        try { $raw = "$($key.GetValue('Desktop', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames))" } finally { $key.Close() }
+    }
+    if (-not $raw -and $profilePath) { $raw = Join-Path $profilePath "Desktop" }
+    if ($profilePath) { $raw = $raw -replace '%USERPROFILE%', $profilePath.Replace('$', '$$') }
+    $folder = [Environment]::ExpandEnvironmentVariables($raw)
+    if ($folder -and (Test-Path -LiteralPath $folder -PathType Container)) { return $folder }
+    return ""
+}
+
+# The desktops a shortcut can go on: that of the Windows user signed in at this screen, who may not be the account
+# running the Script Manager (Run as another user, an administrator's account); that of this account; every user's.
+function Get-ShortcutDesktops {
+    $desktops = New-Object System.Collections.Generic.List[object]
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    try {
+        $session = (Get-Process -Id $PID).SessionId
+        $explorer = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='explorer.exe' AND SessionId=$session" -ErrorAction Stop) | Select-Object -First 1
+        if ($explorer) {
+            $sid = "$((Invoke-CimMethod -InputObject $explorer -MethodName GetOwnerSid -ErrorAction Stop).Sid)"
+            if ($sid -and $sid -ne $me) {
+                $folder = Get-UserDesktop $sid
+                $name = "$((Invoke-CimMethod -InputObject $explorer -MethodName GetOwner -ErrorAction Stop).User)"
+                if ($folder) { $desktops.Add([pscustomobject]@{ Label = "The desktop of $name, signed in"; Folder = $folder }) }
+            }
+        }
+    }
+    catch { }
+    $desktops.Add([pscustomobject]@{ Label = "The desktop of $env:USERNAME$(if ($desktops.Count) { ', running the Script Manager' })"; Folder = [Environment]::GetFolderPath("Desktop") })
+    $desktops.Add([pscustomobject]@{ Label = "Every user's desktop (Public; as administrator)"; Folder = [Environment]::GetFolderPath("CommonDesktopDirectory") })
+    return $desktops
+}
+
+# The shortcut on a desktop: where it opens MOSE from, and whether it runs as administrator. $null when there is none.
+function Get-MoseShortcut([string]$Folder) {
+    $path = Join-Path $Folder $script:ShortcutName
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        return $null
+    }
+    $arguments = ""
+    $shell = New-Object -ComObject WScript.Shell
+    try { $arguments = "$($shell.CreateShortcut($path).Arguments)" } catch { } finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell) }
+    $bytes = [System.IO.File]::ReadAllBytes($path)
+    return [pscustomobject]@{
+        Path    = $path
+        ToHere  = $arguments.IndexOf((Join-Path $PSScriptRoot "Start.ps1"), [StringComparison]::OrdinalIgnoreCase) -ge 0
+        AsAdmin = $bytes.Length -gt 0x15 -and [bool]($bytes[0x15] -band 0x20)
+    }
+}
+
+# Puts the shortcut on a desktop: Windows PowerShell running Start.ps1 -Gui from this folder (the scripts updated,
+# then this window), with the MOSE icon, run as administrator when asked. Returns its path.
+function New-MoseShortcut([string]$Folder, [bool]$AsAdmin) {
+    $path = Join-Path $Folder $script:ShortcutName
+    $icon = Get-MoseIconPath
+    $shell = New-Object -ComObject WScript.Shell
+    try {
+        $link = $shell.CreateShortcut($path)
+        $link.TargetPath = Join-Path $env:windir "System32\WindowsPowerShell\v1.0\powershell.exe"
+        $link.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $PSScriptRoot 'Start.ps1')`" -Gui"
+        $link.WorkingDirectory = $PSScriptRoot
+        if ($icon) { $link.IconLocation = "$icon,0" }
+        $link.Description = "MOSE Script Manager: the reports and the tools (Start.ps1 -Gui)"
+        $link.Save()
+    }
+    finally {
+        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell)
+    }
+    # Run as administrator: a flag of the shortcut's header (byte 0x15, bit 0x20), which WScript can't set.
+    $bytes = [System.IO.File]::ReadAllBytes($path)
+    if ($AsAdmin) { $bytes[0x15] = $bytes[0x15] -bor 0x20 } else { $bytes[0x15] = $bytes[0x15] -band 0xDF }
+    [System.IO.File]::WriteAllBytes($path, $bytes)
+    return $path
+}
+
+# Settings: the desktop shortcut, put on the desktop chosen or removed from it.
+function Show-Settings {
+    $dialog = New-Object System.Windows.Forms.Form
+    $dialog.Text = "Settings"
+    $dialog.Font = $form.Font
+    if ($form.Icon) { $dialog.Icon = $form.Icon }
+    $dialog.FormBorderStyle = "FixedDialog"
+    $dialog.MaximizeBox = $false
+    $dialog.MinimizeBox = $false
+    $dialog.StartPosition = "CenterParent"
+    $dialog.AutoSize = $true
+    $dialog.AutoSizeMode = "GrowAndShrink"
+
+    $panel = New-Object System.Windows.Forms.FlowLayoutPanel
+    $panel.FlowDirection = "TopDown"
+    $panel.WrapContents = $false
+    $panel.AutoSize = $true
+    $panel.Padding = New-Object System.Windows.Forms.Padding(12)
+    $dialog.Controls.Add($panel)
+
+    $title = New-Object System.Windows.Forms.Label
+    $title.Text = "Desktop shortcut"
+    $title.AutoSize = $true
+    $title.Font = New-Object System.Drawing.Font($form.Font, [System.Drawing.FontStyle]::Bold)
+    $panel.Controls.Add($title)
+    $about = New-Object System.Windows.Forms.Label
+    $about.Text = "A shortcut ""MOSE Script Manager"" with the MOSE icon, that opens this window from $PSScriptRoot (Start.ps1 -Gui: the scripts are updated first)."
+    $about.AutoSize = $true
+    $about.MaximumSize = New-Object System.Drawing.Size(480, 0)
+    $about.Margin = New-Object System.Windows.Forms.Padding(3, 3, 3, 8)
+    $panel.Controls.Add($about)
+
+    $choices = @()
+    foreach ($desktop in Get-ShortcutDesktops) {
+        $choice = New-Object System.Windows.Forms.RadioButton
+        $choice.Text = $desktop.Label
+        $choice.Tag = $desktop.Folder
+        $choice.AutoSize = $true
+        $choice.Checked = $choices.Count -eq 0
+        $panel.Controls.Add($choice)
+        $choices += $choice
+    }
+    $adminBox = New-Object System.Windows.Forms.CheckBox
+    $adminBox.Text = "Run as administrator (the tools need it)"
+    $adminBox.AutoSize = $true
+    $adminBox.Checked = $true
+    $adminBox.Margin = New-Object System.Windows.Forms.Padding(3, 8, 3, 3)
+    $panel.Controls.Add($adminBox)
+
+    $status = New-Object System.Windows.Forms.Label
+    $status.AutoSize = $true
+    $status.MaximumSize = New-Object System.Drawing.Size(480, 0)
+    $status.Margin = New-Object System.Windows.Forms.Padding(3, 8, 3, 8)
+    $panel.Controls.Add($status)
+
+    $row = New-Object System.Windows.Forms.FlowLayoutPanel
+    $row.AutoSize = $true
+    $row.WrapContents = $false
+    $panel.Controls.Add($row)
+    $create = New-Object System.Windows.Forms.Button
+    $create.Text = "Create / update"
+    $create.AutoSize = $true
+    $row.Controls.Add($create)
+    $remove = New-Object System.Windows.Forms.Button
+    $remove.Text = "Remove"
+    $remove.AutoSize = $true
+    $row.Controls.Add($remove)
+    $close = New-Object System.Windows.Forms.Button
+    $close.Text = "Close"
+    $close.AutoSize = $true
+    $close.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $row.Controls.Add($close)
+    $dialog.CancelButton = $close
+
+    # -AutoClean deletes this folder when MOSE ends: a shortcut to it would open nothing.
+    $autoClean = $env:MOSE_AUTOCLEAN -eq "1"
+    $showState = {
+        param([string]$Said)
+        $folder = "$((@($choices | Where-Object { $_.Checked }) | Select-Object -First 1).Tag)"
+        $shortcut = Get-MoseShortcut $folder
+        $state = if ($autoClean) { "This folder is deleted when MOSE ends (-AutoClean): a shortcut to it would open nothing. Run Start.ps1 without -AutoClean to make one." }
+        elseif (-not $shortcut) { "Not on that desktop yet." }
+        elseif (-not $shortcut.ToHere) { "On that desktop, opening MOSE from another folder: Create / update points it here." }
+        else { "On that desktop$(if ($shortcut.AsAdmin) { ', run as administrator' } else { '' })." }
+        $status.Text = (@($Said, $state) | Where-Object { $_ }) -join " "
+        $status.ForeColor = if ($Said -match "^Could not") { [System.Drawing.Color]::Firebrick } else { [System.Drawing.SystemColors]::ControlText }
+        $create.Enabled = -not $autoClean
+        $remove.Enabled = [bool]$shortcut
+        if ($shortcut) { $adminBox.Checked = $shortcut.AsAdmin }
+    }
+    foreach ($choice in $choices) { $choice.Add_CheckedChanged({ if ($this.Checked) { & $showState "" } }) }
+    $create.Add_Click({
+        $folder = "$((@($choices | Where-Object { $_.Checked }) | Select-Object -First 1).Tag)"
+        try {
+            $made = New-MoseShortcut -Folder $folder -AsAdmin $adminBox.Checked
+            & $showState "Made: $made."
+        }
+        catch {
+            & $showState "Could not make it: $($_.Exception.Message)$(if ($folder -eq [Environment]::GetFolderPath('CommonDesktopDirectory')) { ' (every user''s desktop needs the Script Manager run as administrator)' })"
+        }
+    })
+    $remove.Add_Click({
+        $folder = "$((@($choices | Where-Object { $_.Checked }) | Select-Object -First 1).Tag)"
+        try {
+            Remove-Item -LiteralPath (Join-Path $folder $script:ShortcutName) -Force -ErrorAction Stop
+            & $showState "Removed."
+        }
+        catch {
+            & $showState "Could not remove it: $($_.Exception.Message)"
+        }
+    })
+    & $showState ""
+    [void]$dialog.ShowDialog($form)
+    $dialog.Dispose()
+}
+
 # Form
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "MOSE Script Manager"
 $form.Size = New-Object System.Drawing.Size(780, 680)
 $form.StartPosition = "CenterScreen"
 $form.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+try {
+    $iconPath = Get-MoseIconPath
+    if ($iconPath) { $form.Icon = New-Object System.Drawing.Icon($iconPath) }
+}
+catch { }
 
 # Controls are docked in reverse order of adding: the output fills what the list and buttons leave.
 $output = New-Object System.Windows.Forms.TextBox
@@ -575,6 +887,7 @@ function Show-ToolOptions {
     $dialog = New-Object System.Windows.Forms.Form
     $dialog.Text = "Run $File"
     $dialog.Font = $form.Font
+    if ($form.Icon) { $dialog.Icon = $form.Icon }
     $dialog.StartPosition = "CenterParent"
     $dialog.MinimizeBox = $false
     $dialog.MaximizeBox = $false
@@ -914,6 +1227,11 @@ Add-Button "IT audit" {
 
 Add-Button "Check for updates" {
     Add-Job -Label "Check for updates" -Path (Join-Path $PSScriptRoot "Start.ps1") -Arguments "-UpdateOnly" -ReloadList -Hidden
+}
+
+# The desktop shortcut, with the MOSE icon.
+Add-Button "Settings" {
+    Show-Settings
 }
 
 Add-Button "Clear output" {

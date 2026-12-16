@@ -56,3 +56,6 @@ KCM-RDP-Backup_*.json
 *_Audit_*.json
 *_Audit_*.xml
 *_Audit_*.drawio
+
+# Drawn by Manager.ps1 for its window and the desktop shortcut.
+MOSE.ico
