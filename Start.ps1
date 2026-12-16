@@ -146,7 +146,7 @@ param(
     [switch]$CleanWinSxS,
 
     # With -ForceOnlineWU, -ForceWSUSWU, -CleanWUBackup, -RepairWindows, -CleanWinSxS, -InstallWinget, -UpdateVeeam,
-    # -VeeamAvExclusions or -CommvaultAvExclusions: the tool asks nothing, it checks and fixes what it can (each tool says how; README,
+    # -VeeamAvExclusions, -CommvaultAvExclusions or -UpdateApps: the tool asks nothing, it checks and fixes what it can (each tool says how; README,
     # "Silent runs").
     [Parameter()]
     [switch]$Silent,
@@ -174,6 +174,11 @@ param(
     # instead of the report. As administrator.
     [Parameter()]
     [switch]$CommvaultAvExclusions,
+
+    # Update the applications of this computer with winget, all of them or those picked (Update-WingetApps.ps1),
+    # after updating, instead of the report. As administrator for the applications installed for every user.
+    [Parameter()]
+    [switch]$UpdateApps,
 
     # Run the IT audit of a client (Audit.ps1) after updating, instead of the report. The audit scripts
     # are downloaded the first time. The audit opens in a window by default; -Console runs it in the terminal.
@@ -252,7 +257,7 @@ if ($ParameterFile) {
 }
 
 # Before the update, so that nothing runs for a mistake.
-$updateTools = @('ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'InstallWinget', 'UpdateVeeam', 'VeeamAvExclusions', 'CommvaultAvExclusions' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" })
+$updateTools = @('ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'InstallWinget', 'UpdateVeeam', 'VeeamAvExclusions', 'CommvaultAvExclusions', 'UpdateApps' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" })
 if ($updateTools.Count -gt 1) {
     throw "Only one at a time: $($updateTools -join ', ')."
 }
@@ -260,7 +265,7 @@ if ($WsusServer -and -not $ForceWSUSWU) {
     throw "-WsusServer goes with -ForceWSUSWU."
 }
 if ($Silent -and $updateTools.Count -eq 0) {
-    throw "-Silent goes with -ForceOnlineWU, -ForceWSUSWU, -CleanWUBackup, -RepairWindows, -CleanWinSxS, -InstallWinget, -UpdateVeeam, -VeeamAvExclusions or -CommvaultAvExclusions."
+    throw "-Silent goes with -ForceOnlineWU, -ForceWSUSWU, -CleanWUBackup, -RepairWindows, -CleanWinSxS, -InstallWinget, -UpdateVeeam, -VeeamAvExclusions, -CommvaultAvExclusions or -UpdateApps."
 }
 foreach ($name in 'ForceReboot', 'NoReboot') {
     if ($PSBoundParameters.ContainsKey($name) -and -not ($ForceOnlineWU -or $ForceWSUSWU)) {
@@ -276,18 +281,18 @@ if ($ForceReboot -and $NoReboot) {
 if ($AutoClean -and $UpdateOnly) {
     throw "-AutoClean and -UpdateOnly don't go together: it would delete the files just downloaded."
 }
-if ($MultiClientMode -and ($Gui -or $Keeper -or $Skills -or $Audit -or $ForceOnlineWU -or $ForceWSUSWU -or $CleanWUBackup -or $RepairWindows -or $CleanWinSxS -or $InstallWinget -or $UpdateVeeam -or $VeeamAvExclusions -or $CommvaultAvExclusions -or $UpdateOnly)) {
-    $with = @('Gui', 'Keeper', 'Skills', 'Audit', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'InstallWinget', 'UpdateVeeam', 'VeeamAvExclusions', 'CommvaultAvExclusions', 'UpdateOnly' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" }) -join ', '
+if ($MultiClientMode -and ($Gui -or $Keeper -or $Skills -or $Audit -or $ForceOnlineWU -or $ForceWSUSWU -or $CleanWUBackup -or $RepairWindows -or $CleanWinSxS -or $InstallWinget -or $UpdateVeeam -or $VeeamAvExclusions -or $CommvaultAvExclusions -or $UpdateApps -or $UpdateOnly)) {
+    $with = @('Gui', 'Keeper', 'Skills', 'Audit', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'InstallWinget', 'UpdateVeeam', 'VeeamAvExclusions', 'CommvaultAvExclusions', 'UpdateApps', 'UpdateOnly' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" }) -join ', '
     throw "-MultiClientMode goes with the report (alone, or with -DryRun, -DebugLog, -Only, -Choose or -OutRTF) and with -Configure, not with $with."
 }
-if ($OutRTF -and ($Gui -or $Keeper -or $Skills -or $Audit -or $ForceOnlineWU -or $ForceWSUSWU -or $CleanWUBackup -or $RepairWindows -or $CleanWinSxS -or $InstallWinget -or $UpdateVeeam -or $VeeamAvExclusions -or $CommvaultAvExclusions -or $UpdateOnly -or $Configure)) {
-    $with = @('Gui', 'Keeper', 'Skills', 'Audit', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'InstallWinget', 'UpdateVeeam', 'VeeamAvExclusions', 'CommvaultAvExclusions', 'UpdateOnly', 'Configure' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" }) -join ', '
+if ($OutRTF -and ($Gui -or $Keeper -or $Skills -or $Audit -or $ForceOnlineWU -or $ForceWSUSWU -or $CleanWUBackup -or $RepairWindows -or $CleanWinSxS -or $InstallWinget -or $UpdateVeeam -or $VeeamAvExclusions -or $CommvaultAvExclusions -or $UpdateApps -or $UpdateOnly -or $Configure)) {
+    $with = @('Gui', 'Keeper', 'Skills', 'Audit', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'InstallWinget', 'UpdateVeeam', 'VeeamAvExclusions', 'CommvaultAvExclusions', 'UpdateApps', 'UpdateOnly', 'Configure' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" }) -join ', '
     throw "-OutRTF goes with the report (alone, or with -DryRun, -DebugLog, -Only, -Choose or -MultiClientMode), not with $with."
 }
 # -Gui opens a window: the Script Manager, or with -Keeper or -Audit their own. With another run, one of the two was
 # left out without a word (-DebugLog -Gui ran the report, no window): said instead, before anything is downloaded.
 if ($Gui -and -not ($Keeper -or $Audit)) {
-    $with = @('Configure', 'DryRun', 'DebugLog', 'Only', 'Choose', 'Skills', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'InstallWinget', 'UpdateVeeam', 'VeeamAvExclusions', 'CommvaultAvExclusions', 'UpdateOnly' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" })
+    $with = @('Configure', 'DryRun', 'DebugLog', 'Only', 'Choose', 'Skills', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'InstallWinget', 'UpdateVeeam', 'VeeamAvExclusions', 'CommvaultAvExclusions', 'UpdateApps', 'UpdateOnly' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" })
     if ($with.Count -gt 0) {
         throw "-Gui and $($with -join ', ') don't go together: -Gui only opens the Script Manager (Report with debug log, Sample report, Configure client and the tools are there), the other runs without it. Give one of them; -AutoClean goes with either."
     }
@@ -398,7 +403,7 @@ $GitClone = Test-Path -LiteralPath (Join-Path $PSScriptRoot ".git")
 $ToolSwitches = [ordered]@{
     ForceOnlineWU = 'Force-Online-WU.ps1'; ForceWSUSWU = 'Force-WSUS-Client.ps1'; CleanWUBackup = 'Clean-WU-Backup.ps1'
     RepairWindows = 'Repair-Windows.ps1'; CleanWinSxS = 'Clean-WinSxS.ps1'; InstallWinget = 'Install-Winget.ps1'
-    UpdateVeeam = 'Update-Veeam.ps1'; VeeamAvExclusions = 'Set-VeeamAvExclusions.ps1'; CommvaultAvExclusions = 'Set-CommvaultAvExclusions.ps1'
+    UpdateVeeam = 'Update-Veeam.ps1'; VeeamAvExclusions = 'Set-VeeamAvExclusions.ps1'; CommvaultAvExclusions = 'Set-CommvaultAvExclusions.ps1'; UpdateApps = 'Update-WingetApps.ps1'
 }
 $WantedTools = @(@($ToolSwitches.Keys | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { $ToolSwitches[$_] }) +
     @($Tool | Where-Object { $_ } | ForEach-Object { "$_".Trim() }) | Select-Object -Unique)
@@ -601,6 +606,7 @@ elseif (-not $Quiet) {
     Write-Host "                           needs (KB1999) and add the missing ones to Microsoft Defender, after a confirmation" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -CommvaultAvExclusions  As administrator, on a Commvault server: the same for the exclusions" -ForegroundColor DarkGray
     Write-Host "                           Commvault lists (CommServe, MediaAgent, client)" -ForegroundColor DarkGray
+    Write-Host "  .\Start.ps1 -UpdateApps  Update the applications with winget: all of them, or those picked from the list" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -RepairWindows -Silent  Any of these tools without a question: it checks, then fixes what it can" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -Audit     Audit a client's network, AD, servers, Microsoft 365 and domains (opens the audit window)" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -Audit -Console  The same in the terminal instead of the window" -ForegroundColor DarkGray
@@ -1082,6 +1088,11 @@ try {
 
     if ($CommvaultAvExclusions) {
         & (Join-Path $PSScriptRoot "Set-CommvaultAvExclusions.ps1") -Silent:$Silent
+        return
+    }
+
+    if ($UpdateApps) {
+        & (Join-Path $PSScriptRoot "Update-WingetApps.ps1") -Silent:$Silent
         return
     }
 

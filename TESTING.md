@@ -87,6 +87,15 @@ What no test on one computer can show. Tick each item, note what went wrong in t
 - [ ] The exclusions added to Defender: the process exclusion `...\ContentStore\Base\*` shown in `Get-MpPreference` (`ExclusionProcess`), and backups no slower than before.
 - [ ] A client only (File System agent): only the install folders and the programs.
 
+## Winget updates
+
+`Update-WingetApps.ps1` was tested on 2026-12-16 with winget's lists stood in (29 checks): English and French headers, a version `< x`, a Microsoft Store app, a name of wide characters (its columns moved), the table of the packages updated only when named and the sentence after it; all of them with `-Silent`, `-Id` by id, name and `*`, `-Exclude`, Enter, numbers and N typed, `-AnalyzeOnly`, without winget (installed with `-Silent`, not with `-AnalyzeOnly`), an older winget without `--disable-interactivity`, the results of winget's exit codes. The list of the real winget 1.30 of one computer was read right (10 updates, names of 60 characters). What only real updates show:
+
+- [ ] `-AnalyzeOnly`, then all of them on a test computer: each one's result right, the transcript in `C:\ProgramData\MOSE\Winget-Updates`.
+- [ ] An application running during its update (e.g. Notepad++): said, the others updated, exit code 1.
+- [ ] A server without winget, with `-Silent`: winget installed first, then the updates.
+- [ ] From the Script Manager: **Update-WingetApps.ps1** downloaded the first time, `-Id` typed in its options window.
+
 ## Script Manager
 
 The tools' options window was tested on 2026-12-15 with the real `Manager.ps1` and the real tools, each window opened off-screen, its fields set and its **Run** button clicked (42 checks): every tool's window opens; the options read from each `param()` and its help; a switch, a yes/no (`-DeepReset` at No gives `-DeepReset:$false`), a number (refused when it is not one), a text with a quote, a list; a credential not settable; **Other**; a list entry's options preset (`Update-Veeam.ps1 -Diagnose`); **Silent tools**; Cancel; a report still run without a window. The options it gave were bound by a copy of each tool's `param()`. The way tools are run was tested on a tool that keeps its own transcript: each `Write-Host` line and each error once in that transcript (they were twice), the same lines in the Script Manager's output as before, and its window in its colors (✓ and é included). What only use shows:
