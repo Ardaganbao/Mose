@@ -17,7 +17,7 @@
     Installs the latest version even when it is already here, e.g. to repair winget.
 
 .PARAMETER Silent
-    Changes nothing: this script asks nothing. Accepted like in the other tools.
+    This script asks nothing anyway: -Silent only keeps its log from opening in Notepad at the end.
 
 .NOTES
     Windows 10 1809 or Windows Server 2019 and later. Without administrator rights, for this Windows user only.
@@ -385,17 +385,42 @@ function Install-Winget([switch]$Force) {
     return 1
 }
 
+# The log of this run, in C:\ProgramData\MOSE\<tool>: its transcript, opened in Notepad when it ends, unless -Silent
+# (or nobody is at this computer: a remote session, a scheduled task).
+function Start-ToolLog([string]$Name) {
+    $folder = Join-Path $env:ProgramData "MOSE\$Name"
+    $path = Join-Path $folder "$($Name)_$(Get-Date -Format 'yyyyMMdd_HHmmss').log"
+    try { New-Item -ItemType Directory -Path $folder -Force | Out-Null; Start-Transcript -LiteralPath $path | Out-Null; return $path } catch { return '' }
+}
+function Stop-ToolLog([string]$Path) {
+    if (-not $Path) { return }
+    try { Stop-Transcript | Out-Null } catch { }
+    if ($Silent -or -not [Environment]::UserInteractive -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+    try { Start-Process -FilePath (Join-Path $env:windir 'notepad.exe') -ArgumentList "`"$Path`"" } catch { }
+}
+
 if ($MyInvocation.InvocationName -ne '.') {
-    # GitHub requires TLS 1.2, which Windows PowerShell 5.1 may not use by default (as in Start.ps1).
-    if ([int][Net.ServicePointManager]::SecurityProtocol -ne 0) {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    }
+    $toolLog = Start-ToolLog 'Install-Winget'
     try {
-        $exitCode = [int](@(Install-Winget -Force:$Force) | Select-Object -Last 1)
+        # GitHub requires TLS 1.2, which Windows PowerShell 5.1 may not use by default (as in Start.ps1).
+        if ([int][Net.ServicePointManager]::SecurityProtocol -ne 0) {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        }
+        try {
+            $exitCode = [int](@(Install-Winget -Force:$Force) | Select-Object -Last 1)
+        }
+        catch {
+            Write-Warn "winget could not be installed: $($_.Exception.Message)"
+            $exitCode = 1
+        }
+        exit $exitCode
     }
     catch {
-        Write-Warn "winget could not be installed: $($_.Exception.Message)"
-        $exitCode = 1
+        # Said in the log before it closes, then as before.
+        Write-Host "[!] $($_.Exception.Message)" -ForegroundColor Yellow
+        throw
     }
-    exit $exitCode
+    finally {
+        Stop-ToolLog $toolLog
+    }
 }

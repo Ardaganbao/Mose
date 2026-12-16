@@ -261,71 +261,96 @@ function Get-SfcSummary([datetime]$Since, [string]$Path = (Join-Path $env:windir
 
 # ----------------- Run -----------------
 
+# The log of this run, in C:\ProgramData\MOSE\<tool>: its transcript, opened in Notepad when it ends, unless -Silent
+# (or nobody is at this computer: a remote session, a scheduled task).
+function Start-ToolLog([string]$Name) {
+    $folder = Join-Path $env:ProgramData "MOSE\$Name"
+    $path = Join-Path $folder "$($Name)_$(Get-Date -Format 'yyyyMMdd_HHmmss').log"
+    try { New-Item -ItemType Directory -Path $folder -Force | Out-Null; Start-Transcript -LiteralPath $path | Out-Null; return $path } catch { return '' }
+}
+function Stop-ToolLog([string]$Path) {
+    if (-not $Path) { return }
+    try { Stop-Transcript | Out-Null } catch { }
+    if ($Silent -or -not [Environment]::UserInteractive -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+    try { Start-Process -FilePath (Join-Path $env:windir 'notepad.exe') -ArgumentList "`"$Path`"" } catch { }
+}
+
 if ($MyInvocation.InvocationName -ne '.') {
-    $ErrorActionPreference = 'Stop'
-    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-    if (-not $isAdmin) { throw 'Run this script from an elevated PowerShell session (Run as Administrator).' }
-    if (-not (Get-Command Repair-WindowsImage -ErrorAction SilentlyContinue)) { throw "PowerShell's DISM module is missing: it comes with Windows 8 and Windows Server 2012 and later." }
-    $problems = @()
-    $sourcePath = if ($Source) { Resolve-RepairSource $Source } else { '' }
-    if (Test-PendingRestart) {
-        Write-Warn 'Windows waits for a restart to finish installing updates: DISM and SFC may refuse to repair before it. If they do, restart and run this again.'
-    }
+    $toolLog = Start-ToolLog 'Repair-Windows'
+    try {
+        $ErrorActionPreference = 'Stop'
+        $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        if (-not $isAdmin) { throw 'Run this script from an elevated PowerShell session (Run as Administrator).' }
+        if (-not (Get-Command Repair-WindowsImage -ErrorAction SilentlyContinue)) { throw "PowerShell's DISM module is missing: it comes with Windows 8 and Windows Server 2012 and later." }
+        $problems = @()
+        $sourcePath = if ($Source) { Resolve-RepairSource $Source } else { '' }
+        if (Test-PendingRestart) {
+            Write-Warn 'Windows waits for a restart to finish installing updates: DISM and SFC may refuse to repair before it. If they do, restart and run this again.'
+        }
 
-    Write-Stage 'Step 1 of 3: checking the component store (DISM)'
-    $state = Invoke-DismCheck -Mode CheckHealth -Duration 'a few seconds'
-    $state = Invoke-DismCheck -Mode ScanHealth -Duration 'often 5 to 20 minutes'
+        Write-Stage 'Step 1 of 3: checking the component store (DISM)'
+        $state = Invoke-DismCheck -Mode CheckHealth -Duration 'a few seconds'
+        $state = Invoke-DismCheck -Mode ScanHealth -Duration 'often 5 to 20 minutes'
 
-    Write-Stage 'Step 2 of 3: repairing the component store (DISM RestoreHealth)'
-    if ($state -eq 'Healthy') {
-        Write-Ok 'The component store is not damaged: nothing to repair.'
-    }
-    elseif ($ScanOnly) {
-        Write-Warn 'The component store is damaged: not repaired (-ScanOnly). Run this without -ScanOnly to repair it.'
-        $problems += 'component store damaged'
-    }
-    elseif ($state -eq 'NonRepairable') {
-        Write-Warn 'DISM cannot repair this component store. Repair Windows with an in-place upgrade: run setup.exe from an ISO of the same version of Windows and keep the files and apps.'
-        $problems += 'component store not repairable'
-    }
-    elseif (Invoke-StoreRepair -SourcePath $sourcePath -Silent:$Silent) {
-        Write-Ok 'The component store is repaired.'
-    }
-    else {
-        $problems += 'component store not repaired'
-    }
+        Write-Stage 'Step 2 of 3: repairing the component store (DISM RestoreHealth)'
+        if ($state -eq 'Healthy') {
+            Write-Ok 'The component store is not damaged: nothing to repair.'
+        }
+        elseif ($ScanOnly) {
+            Write-Warn 'The component store is damaged: not repaired (-ScanOnly). Run this without -ScanOnly to repair it.'
+            $problems += 'component store damaged'
+        }
+        elseif ($state -eq 'NonRepairable') {
+            Write-Warn 'DISM cannot repair this component store. Repair Windows with an in-place upgrade: run setup.exe from an ISO of the same version of Windows and keep the files and apps.'
+            $problems += 'component store not repairable'
+        }
+        elseif (Invoke-StoreRepair -SourcePath $sourcePath -Silent:$Silent) {
+            Write-Ok 'The component store is repaired.'
+        }
+        else {
+            $problems += 'component store not repaired'
+        }
 
-    Write-Stage 'Step 3 of 3: checking the system files (SFC)'
-    $sfcMode = if ($ScanOnly) { '/verifyonly' } else { '/scannow' }
-    # From a 32-bit PowerShell, System32 is the 32-bit one, where SFC does not start.
-    $system = if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { 'Sysnative' } else { 'System32' }
-    Write-Info "sfc $sfcMode (often 10 to 20 minutes)"
-    $sfcStart = (Get-Date).AddSeconds(-5)
-    $sfc = Invoke-ToolWithProgress -FilePath (Join-Path $env:windir "$system\sfc.exe") -Arguments $sfcMode -Activity 'SFC: checking the system files' -Encoding ([Text.Encoding]::Unicode)
-    $summary = Get-SfcSummary -Since $sfcStart
-    if ($summary.Repaired.Count -gt 0) {
-        Write-Ok "SFC repaired $($summary.Repaired.Count) file(s):"
-        $summary.Repaired | Select-Object -First 15 | ForEach-Object { Write-Host "    $_" }
-        if ($summary.Repaired.Count -gt 15) { Write-Host "    ... and $($summary.Repaired.Count - 15) more" }
-        Write-Warn 'Restart the computer: some repaired files are only replaced at the restart.'
-    }
-    if ($summary.Failed.Count -gt 0) {
-        Write-Warn "SFC could not repair $($summary.Failed.Count) file(s):"
-        $summary.Failed | Select-Object -First 15 | ForEach-Object { Write-Host "    $_" }
-        if ($summary.Failed.Count -gt 15) { Write-Host "    ... and $($summary.Failed.Count - 15) more" }
-        Write-Warn 'Restart and run this again; if they stay, repair Windows with an in-place upgrade (setup.exe from an ISO of the same version, keeping the files and apps).'
-        $problems += 'system files not repaired'
-    }
-    if ($summary.Repaired.Count -eq 0 -and $summary.Failed.Count -eq 0) {
-        if ($sfc.ExitCode -eq 0) { Write-Ok 'SFC found no damaged system file.' }
-        else { Write-Warn "SFC ended with code $($sfc.ExitCode): see its message above." }
-    }
-    Write-Info "Details: $env:windir\Logs\CBS\CBS.log (SFC) and $env:windir\Logs\DISM\dism.log (DISM)."
+        Write-Stage 'Step 3 of 3: checking the system files (SFC)'
+        $sfcMode = if ($ScanOnly) { '/verifyonly' } else { '/scannow' }
+        # From a 32-bit PowerShell, System32 is the 32-bit one, where SFC does not start.
+        $system = if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { 'Sysnative' } else { 'System32' }
+        Write-Info "sfc $sfcMode (often 10 to 20 minutes)"
+        $sfcStart = (Get-Date).AddSeconds(-5)
+        $sfc = Invoke-ToolWithProgress -FilePath (Join-Path $env:windir "$system\sfc.exe") -Arguments $sfcMode -Activity 'SFC: checking the system files' -Encoding ([Text.Encoding]::Unicode)
+        $summary = Get-SfcSummary -Since $sfcStart
+        if ($summary.Repaired.Count -gt 0) {
+            Write-Ok "SFC repaired $($summary.Repaired.Count) file(s):"
+            $summary.Repaired | Select-Object -First 15 | ForEach-Object { Write-Host "    $_" }
+            if ($summary.Repaired.Count -gt 15) { Write-Host "    ... and $($summary.Repaired.Count - 15) more" }
+            Write-Warn 'Restart the computer: some repaired files are only replaced at the restart.'
+        }
+        if ($summary.Failed.Count -gt 0) {
+            Write-Warn "SFC could not repair $($summary.Failed.Count) file(s):"
+            $summary.Failed | Select-Object -First 15 | ForEach-Object { Write-Host "    $_" }
+            if ($summary.Failed.Count -gt 15) { Write-Host "    ... and $($summary.Failed.Count - 15) more" }
+            Write-Warn 'Restart and run this again; if they stay, repair Windows with an in-place upgrade (setup.exe from an ISO of the same version, keeping the files and apps).'
+            $problems += 'system files not repaired'
+        }
+        if ($summary.Repaired.Count -eq 0 -and $summary.Failed.Count -eq 0) {
+            if ($sfc.ExitCode -eq 0) { Write-Ok 'SFC found no damaged system file.' }
+            else { Write-Warn "SFC ended with code $($sfc.ExitCode): see its message above." }
+        }
+        Write-Info "Details: $env:windir\Logs\CBS\CBS.log (SFC) and $env:windir\Logs\DISM\dism.log (DISM)."
 
-    if ($problems.Count -gt 0) {
-        Write-Warn "Not everything is repaired: $($problems -join ', ')."
-        exit 1
+        if ($problems.Count -gt 0) {
+            Write-Warn "Not everything is repaired: $($problems -join ', ')."
+            exit 1
+        }
+        Write-Ok 'Windows checked and repaired.'
+        exit 0
     }
-    Write-Ok 'Windows checked and repaired.'
-    exit 0
+    catch {
+        # Said in the log before it closes, then as before.
+        Write-Host "[!] $($_.Exception.Message)" -ForegroundColor Yellow
+        throw
+    }
+    finally {
+        Stop-ToolLog $toolLog
+    }
 }

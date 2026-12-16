@@ -1037,6 +1037,11 @@ function Invoke-VeeamUpdate([string]$LogFolder, [string]$Stamp) {
 
 # ----------------- Run -----------------
 
+# Not -Silent, and someone at this computer: the log of this run opens in Notepad when it ends.
+function Open-ToolLog([string]$Path) {
+    if ($Silent -or -not [Environment]::UserInteractive -or -not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+    try { Start-Process -FilePath (Join-Path $env:windir 'notepad.exe') -ArgumentList "`"$Path`"" } catch { }
+}
 if ($MyInvocation.InvocationName -ne '.') {
     $ErrorActionPreference = 'Stop'
     $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -1049,7 +1054,8 @@ if ($MyInvocation.InvocationName -ne '.') {
     New-Item -ItemType Directory -Path $DownloadFolder -Force | Out-Null
     $runStamp = Get-Date -Format 'yyyyMMdd_HHmmss'
     $transcript = $false
-    try { Start-Transcript -LiteralPath (Join-Path $logs "Update-Veeam_$runStamp.log") | Out-Null; $transcript = $true } catch { }
+    $logFile = Join-Path $logs "Update-Veeam_$runStamp.log"
+    try { Start-Transcript -LiteralPath $logFile | Out-Null; $transcript = $true } catch { }
     $exitCode = 1
     try {
         if ($Diagnose) {
@@ -1065,5 +1071,6 @@ if ($MyInvocation.InvocationName -ne '.') {
     finally {
         if ($transcript) { try { Stop-Transcript | Out-Null } catch { } }
     }
+    if ($transcript) { Open-ToolLog $logFile }
     exit $exitCode
 }

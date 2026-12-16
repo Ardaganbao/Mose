@@ -30,10 +30,11 @@ param(
     [Parameter()]
     [switch]$UpdateOnly,
 
-    # When the run ends, also when it fails: delete what MOSE downloaded or made here to work (its scripts, settings,
-    # GitHub token, caches, temporary files and a Veeam download), and keep Start.ps1 and the results: the reports,
-    # the debug logs, the audits, the exports and the tools' logs. The client's configuration and passwords, in this
-    # Windows user's vault, are kept: the next run of Start.ps1 downloads the scripts again and runs as before.
+    # When the run ends, also when it fails: delete what MOSE downloaded or made here to work (its scripts, Start.ps1
+    # included, settings, GitHub token, caches, temporary files and a Veeam download), and keep only the results: the
+    # reports, the debug logs, the audits, the exports and the tools' logs. A run that ends without it (a crash, its
+    # window closed, a restart) is cleaned at the next start of Windows. The client's configuration and passwords,
+    # in this Windows user's vault, are kept: the one-liner installs and runs it again as before.
     [Parameter()]
     [switch]$AutoClean,
 
@@ -613,8 +614,9 @@ elseif (-not $Quiet) {
     Write-Host "  .\Start.ps1 -Audit -Console  The same in the terminal instead of the window" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -Audit -AddSubnet 10.0.20.0/24  The audit's options (see Audit.ps1) work here too" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -Gui         Open the Script Manager to turn reports on/off and run them" -ForegroundColor DarkGray
-    Write-Host "  .\Start.ps1 -AutoClean   With any of these: when it ends, delete the scripts and what they made to work," -ForegroundColor DarkGray
-    Write-Host "                           keeping Start.ps1, the reports and the logs (the configuration stays in the vault)" -ForegroundColor DarkGray
+    Write-Host "  .\Start.ps1 -AutoClean   With any of these: when it ends (or at the next start of Windows after a crash)," -ForegroundColor DarkGray
+    Write-Host "                           delete every script, Start.ps1 too, keeping the reports and the logs (the" -ForegroundColor DarkGray
+    Write-Host "                           configuration stays in the vault)" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -Tool Update-Veeam.ps1 -UpdateOnly  Download a tool now: each one is downloaded the first time" -ForegroundColor DarkGray
     Write-Host "                           it is used (its switch, or the Script Manager)" -ForegroundColor DarkGray
     Write-Host "  .\Start.ps1 -UpdateOnly  Update without running anything" -ForegroundColor DarkGray
@@ -775,32 +777,32 @@ function Update-RepoFile {
     }
 }
 
-# -AutoClean, when the run ends: what MOSE downloaded or made here to work goes, the results stay. Only names MOSE
-# uses are deleted, so a file someone else put in this folder is never touched; the client's configuration and
-# passwords are in the vault, not here, and stay.
-function Invoke-AutoClean {
-    Write-Host ""
-    if ($GitClone) {
-        Write-Warning "-AutoClean: this folder is a git clone, so nothing is deleted."
+# -AutoClean: what MOSE downloaded or made in a folder to work goes, Start.ps1 too, and the results stay (the
+# reports, the debug logs, the audits, the exports). Only names MOSE uses are deleted, so a file someone else put in
+# the folder is never touched; the folder itself goes when nothing is left in it. The client's configuration and
+# passwords are in the vault, not there, and stay. Self-contained: the clean-up planned at the next start of Windows
+# runs it from a script of its own (Register-AutoCleanAtBoot), Start.ps1 being gone by then.
+function Invoke-MoseAutoClean {
+    param(
+        [string]$Folder,
+        # The name Start.ps1 was run as (it may be start.ps1).
+        [string]$StartName = 'Start.ps1',
+        # The temporary folder of the Windows user who ran it (the clean-up at startup runs as the system).
+        [string]$TempFolder = [System.IO.Path]::GetTempPath()
+    )
+
+    if (Test-Path -LiteralPath (Join-Path $Folder '.git')) {
+        Write-Warning "-AutoClean: $Folder is a git clone, so nothing is deleted."
         return
     }
 
-    # The scripts started from the Script Manager (-Gui) may still run: they end first.
-    $running = @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId = $PID" -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -in 'powershell.exe', 'pwsh.exe' })
-    if ($running.Count -gt 0) {
-        Write-Host "-AutoClean: waiting for the $($running.Count) script(s) still running to end..." -ForegroundColor DarkGray
-        foreach ($process in $running) {
-            Wait-Process -Id $process.ProcessId -ErrorAction SilentlyContinue
-        }
-    }
-
     # Every script of the configuration (a tool listed with options, "Update-Veeam.ps1 -Diagnose", by its file),
-    # the configuration, the settings of this computer, the GitHub token and the caches.
+    # the configuration, the settings of this computer, the GitHub token, the caches, and Start.ps1.
+    $configPath = Join-Path $Folder 'updater.config.json'
     $names = New-Object System.Collections.Generic.List[string]
-    if (Test-Path -LiteralPath $ConfigPath -PathType Leaf) {
+    if (Test-Path -LiteralPath $configPath -PathType Leaf) {
         try {
-            $cleanConfig = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
+            $cleanConfig = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
             foreach ($group in 'Files', 'Modules', 'Keeper', 'Skills', 'Audit', 'Scripts', 'Tools') {
                 if ($cleanConfig.PSObject.Properties[$group]) {
                     foreach ($entry in @($cleanConfig.$group)) {
@@ -817,29 +819,27 @@ function Invoke-AutoClean {
             }
         }
         catch {
-            Write-Warning "-AutoClean: $ConfigPath can't be read, so only the settings are deleted: $($_.Exception.Message)"
+            Write-Warning "-AutoClean: $configPath can't be read, so only the settings are deleted: $($_.Exception.Message)"
         }
     }
-    foreach ($name in 'updater.config.json', 'scripts.local.json', 'modules.local.json', 'installed-version.txt', 'github-token.xml', 'keeper.local.json', 'Renew-CommvaultToken.log') {
+    foreach ($name in 'updater.config.json', 'scripts.local.json', 'modules.local.json', 'installed-version.txt', 'github-token.xml', 'keeper.local.json', 'Renew-CommvaultToken.log', 'Start.ps1', $StartName) {
         $names.Add($name)
     }
 
-    $self = Split-Path -Leaf $PSCommandPath
-    $files = @($names | Where-Object { $_ -and $_ -ne $self } | Select-Object -Unique | ForEach-Object { Join-Path $PSScriptRoot $_ })
+    $files = @($names | Where-Object { $_ } | Select-Object -Unique | ForEach-Object { Join-Path $Folder $_ })
     # The vault password of Renew-CommvaultToken.ps1, and the Subscriptions exports kept for the next reports.
-    $files += @(Get-ChildItem -LiteralPath $PSScriptRoot -File -ErrorAction SilentlyContinue |
+    $files += @(Get-ChildItem -LiteralPath $Folder -File -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -like '*.password.xml' -or $_.Name -like 'Subscriptions_*.csv' } | ForEach-Object { $_.FullName })
     # What the scripts leave in the temporary folder when a run stops halfway, and the download of Update-Veeam.ps1
     # (its logs stay).
-    $temp = [System.IO.Path]::GetTempPath()
-    $files += @(Get-ChildItem -LiteralPath $temp -File -ErrorAction SilentlyContinue |
+    $files += @(Get-ChildItem -LiteralPath $TempFolder -File -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -like 'MOSE-*' -or $_.Name -like 'mose-audit-dev-*' -or $_.Name -like 'VeeamReport_*.md*' -or $_.Name -like 'VeeamReportCredential_*.xml' } |
         ForEach-Object { $_.FullName })
     $veeamFolder = Join-Path $env:ProgramData 'MOSE\Update-Veeam'
     $files += @(Get-ChildItem -LiteralPath $veeamFolder -File -ErrorAction SilentlyContinue |
         Where-Object { $_.Extension -in '.iso', '.exe', '.part' -or $_.Name -like 'answer_*.xml' } | ForEach-Object { $_.FullName })
-    $folders = @((Join-Path $PSScriptRoot 'audit-cache'), (Join-Path $PSScriptRoot 'skills-upload')) +
-        @(Get-ChildItem -LiteralPath $temp -Directory -ErrorAction SilentlyContinue |
+    $folders = @((Join-Path $Folder 'audit-cache'), (Join-Path $Folder 'skills-upload')) +
+        @(Get-ChildItem -LiteralPath $TempFolder -Directory -ErrorAction SilentlyContinue |
             Where-Object { $_.Name -like 'gh-update-*' -or $_.Name -like 'CommvaultReport_*' -or $_.Name -like 'MOSE-winget-*' } |
             ForEach-Object { $_.FullName })
 
@@ -857,40 +857,146 @@ function Invoke-AutoClean {
             $failed += $file
         }
     }
-    foreach ($folder in $folders) {
-        if (-not (Test-Path -LiteralPath $folder -PathType Container)) {
+    foreach ($item in $folders) {
+        if (-not (Test-Path -LiteralPath $item -PathType Container)) {
             continue
         }
         try {
-            Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction Stop
+            Remove-Item -LiteralPath $item -Recurse -Force -ErrorAction Stop
             $deleted++
         }
         catch {
-            $failed += $folder
+            $failed += $item
         }
     }
 
     # The folders the skills' files were in (skills\health-check-summary\assets...), once empty, deepest first.
     $subfolders = @($names | Where-Object { $_ -match '[\\/]' } | ForEach-Object {
-            $folder = Split-Path -Parent ($_ -replace '/', '\')
-            while ($folder) {
-                $folder
-                $folder = Split-Path -Parent $folder
+            $sub = Split-Path -Parent ($_ -replace '/', '\')
+            while ($sub) {
+                $sub
+                $sub = Split-Path -Parent $sub
             }
         } | Select-Object -Unique | Sort-Object -Property Length -Descending)
-    foreach ($folder in $subfolders) {
-        $path = Join-Path $PSScriptRoot $folder
+    foreach ($sub in $subfolders) {
+        $path = Join-Path $Folder $sub
         if ((Test-Path -LiteralPath $path -PathType Container) -and -not (Get-ChildItem -LiteralPath $path -Force -ErrorAction SilentlyContinue)) {
             Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
         }
     }
 
-    Write-Host "-AutoClean: deleted $deleted file(s) and folder(s) MOSE downloaded or made to work." -ForegroundColor Green
+    Write-Host "-AutoClean: deleted $deleted file(s) and folder(s) MOSE downloaded or made to work, Start.ps1 included." -ForegroundColor Green
     foreach ($item in $failed) {
         Write-Warning "-AutoClean: could not delete $item (in use?)."
     }
-    $left = @(Get-ChildItem -LiteralPath $PSScriptRoot -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
-    Write-Host "Left in ${PSScriptRoot}: $($left -join ', ')" -ForegroundColor DarkGray
+    $left = @(Get-ChildItem -LiteralPath $Folder -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+    if ($left.Count -gt 0) {
+        Write-Host "Left in ${Folder}: $($left -join ', ')" -ForegroundColor DarkGray
+    }
+    else {
+        # Nothing left: the folder goes too (not while a PowerShell window is in it).
+        Remove-Item -LiteralPath $Folder -Force -ErrorAction SilentlyContinue
+        Write-Host "Nothing left in $Folder$(if (Test-Path -LiteralPath $Folder) { '' } else { ': removed' })." -ForegroundColor DarkGray
+    }
+}
+
+# The clean-up of this folder planned at the next start of Windows: its name, its script (outside the folder, which
+# it cleans) and whether it is a scheduled task (as administrator) or a RunOnce entry of this Windows user.
+function Get-AutoCleanAtBoot {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $hash = -join ($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes("$PSScriptRoot".ToLowerInvariant())) | Select-Object -First 4 | ForEach-Object { $_.ToString('x2') }) }
+    finally { $sha.Dispose() }
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    $scripts = @((Join-Path $env:ProgramData "MOSE\AutoClean\AutoClean_$hash.ps1"), (Join-Path $env:LOCALAPPDATA "MOSE\AutoClean\AutoClean_$hash.ps1"))
+    return [pscustomobject]@{ Name = "MOSE AutoClean $hash"; Admin = $isAdmin; Script = $(if ($isAdmin) { $scripts[0] } else { $scripts[1] }); Scripts = $scripts }
+}
+
+# -AutoClean, as the run starts: the clean-up is also planned at the next start of Windows, for a run that ends
+# without it (a crash, its window closed, a restart): a scheduled task at startup as administrator (run as the
+# system), else a RunOnce entry at this user's next sign-in. Its script cleans with Invoke-MoseAutoClean, then
+# deletes itself and the task. A run that ends normally cancels it.
+function Register-AutoCleanAtBoot {
+    $plan = Get-AutoCleanAtBoot
+    $quote = { param($Text) "'" + ("$Text" -replace "'", "''") + "'" }
+    try {
+        New-Item -ItemType Directory -Path (Split-Path -Parent $plan.Script) -Force | Out-Null
+        $lines = @(
+            "# Written by Start.ps1 -AutoClean on $(Get-Date -Format 'yyyy-MM-dd HH:mm'): cleans $PSScriptRoot at the next start of Windows,"
+            '# for a run that ended without it, then deletes itself.'
+            'function Invoke-MoseAutoClean {'
+            "$(${function:Invoke-MoseAutoClean})".Trim()
+            '}'
+            "Invoke-MoseAutoClean -Folder $(& $quote $PSScriptRoot) -StartName $(& $quote (Split-Path -Leaf $PSCommandPath)) -TempFolder $(& $quote ([System.IO.Path]::GetTempPath()))"
+            "try { Unregister-ScheduledTask -TaskName $(& $quote $plan.Name) -Confirm:`$false -ErrorAction Stop } catch { }"
+            'Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue'
+        )
+        # With a byte order mark: Windows PowerShell reads a path with accents right.
+        [System.IO.File]::WriteAllText($plan.Script, ($lines -join "`r`n"), (New-Object System.Text.UTF8Encoding($true)))
+        $powershell = Join-Path $PSHOME 'powershell.exe'
+        $arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$($plan.Script)`""
+        if ($plan.Admin) {
+            $action = New-ScheduledTaskAction -Execute $powershell -Argument $arguments
+            $trigger = New-ScheduledTaskTrigger -AtStartup
+            $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+            Register-ScheduledTask -TaskName $plan.Name -Action $action -Trigger $trigger -Principal $principal -Description "Cleans $PSScriptRoot (Start.ps1 -AutoClean) when a run ended without it." -Force -ErrorAction Stop | Out-Null
+            Write-Host "-AutoClean: also planned at the next start of Windows (task `"$($plan.Name)`"), in case this run ends without it." -ForegroundColor DarkGray
+        }
+        else {
+            Set-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce' -Name $plan.Name -Value "`"$powershell`" $arguments" -ErrorAction Stop
+            Write-Host "-AutoClean: also planned at the next sign-in of $env:USERNAME, in case this run ends without it." -ForegroundColor DarkGray
+        }
+    }
+    catch {
+        Write-Warning "-AutoClean: the clean-up could not be planned for the next start of Windows ($($_.Exception.Message)): if this run ends without it, run the one-liner with -AutoClean again."
+    }
+}
+
+# The clean-up planned at the next start of Windows, cancelled: the run ended with its clean-up, or this folder is
+# used again without -AutoClean.
+function Unregister-AutoCleanAtBoot {
+    $plan = Get-AutoCleanAtBoot
+    if (-not @($plan.Scripts | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }).Count) {
+        return
+    }
+    try { Unregister-ScheduledTask -TaskName $plan.Name -Confirm:$false -ErrorAction Stop } catch { }
+    try { Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce' -Name $plan.Name -ErrorAction Stop } catch { }
+    foreach ($script in $plan.Scripts) {
+        Remove-Item -LiteralPath $script -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# -AutoClean, when the run ends: the scripts started from the Script Manager (-Gui) end first, then the clean-up,
+# and the one planned at the next start of Windows is cancelled.
+function Invoke-AutoClean {
+    Write-Host ""
+    if ($GitClone) {
+        Write-Warning "-AutoClean: this folder is a git clone, so nothing is deleted."
+        return
+    }
+    $running = @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId = $PID" -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -in 'powershell.exe', 'pwsh.exe' })
+    if ($running.Count -gt 0) {
+        Write-Host "-AutoClean: waiting for the $($running.Count) script(s) still running to end..." -ForegroundColor DarkGray
+        foreach ($process in $running) {
+            Wait-Process -Id $process.ProcessId -ErrorAction SilentlyContinue
+        }
+    }
+    Invoke-MoseAutoClean -Folder $PSScriptRoot -StartName (Split-Path -Leaf $PSCommandPath)
+    Unregister-AutoCleanAtBoot
+    Remove-Item -Path Env:\MOSE_AUTOCLEAN -ErrorAction SilentlyContinue
+}
+
+# -AutoClean: the clean-up is also planned at the next start of Windows, before anything is downloaded, in case this
+# run ends without it (a crash, its window closed, a restart). The scripts this run starts (from the Script Manager)
+# inherit MOSE_AUTOCLEAN, so that they don't cancel it. A run without it cancels a clean-up still planned for this
+# folder: it is used again. Also after the restart of an updated Start.ps1 (-UpdatesApplied): the older one that ran
+# first may not have done it, and doing it twice changes nothing.
+if ($AutoClean -and -not $GitClone) {
+    $env:MOSE_AUTOCLEAN = '1'
+    Register-AutoCleanAtBoot
+}
+elseif (-not $AutoClean -and -not $env:MOSE_AUTOCLEAN) {
+    Unregister-AutoCleanAtBoot
 }
 
 if (-not $UpdatesApplied -and ($FirstRun -or -not $SkipUpdate -or $ToolMissing)) {
@@ -1024,15 +1130,15 @@ if (-not $UpdatesApplied -and ($FirstRun -or -not $SkipUpdate -or $ToolMissing))
     }
 }
 
-# A tool this run needs that could not be downloaded (GitHub not reachable): said, rather than "not recognized".
-$stillMissing = @($WantedTools | Where-Object { -not (Test-Path -LiteralPath (Join-Path $PSScriptRoot $_) -PathType Leaf) })
-if ($stillMissing.Count -gt 0) {
-    $message = "$($stillMissing -join ', ') could not be downloaded (tools are downloaded the first time they are used): run .\Start.ps1 -Tool $($stillMissing -join ',') -UpdateOnly where GitHub can be reached."
-    if ($UpdateOnly) { Write-Warning $message } else { throw $message }
-}
-
 # The run itself; -AutoClean then cleans, also when it failed or was stopped (Ctrl+C).
 try {
+    # A tool this run needs that could not be downloaded (GitHub not reachable): said, rather than "not recognized".
+    $stillMissing = @($WantedTools | Where-Object { -not (Test-Path -LiteralPath (Join-Path $PSScriptRoot $_) -PathType Leaf) })
+    if ($stillMissing.Count -gt 0) {
+        $message = "$($stillMissing -join ', ') could not be downloaded (tools are downloaded the first time they are used): run .\Start.ps1 -Tool $($stillMissing -join ',') -UpdateOnly where GitHub can be reached."
+        if ($UpdateOnly) { Write-Warning $message } else { throw $message }
+    }
+
     if ($UpdateOnly) {
         return
     }

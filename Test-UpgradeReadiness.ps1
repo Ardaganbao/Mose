@@ -262,7 +262,8 @@ function Expand-SystemPartition {
 function Remove-OldUpdateBackups {
     $clean = if ($PSScriptRoot) { Join-Path $PSScriptRoot 'Clean-WU-Backup.ps1' } else { '' }
     if ($clean -and (Test-Path -LiteralPath $clean)) {
-        & $clean -OlderThanDays 1 -Force
+        # -Silent: its own log does not open in Notepad in the middle of this run.
+        & $clean -OlderThanDays 1 -Force -Silent
         return
     }
     foreach ($folder in Get-OldUpdateBackups) {
@@ -976,25 +977,50 @@ function Install-WindowsUpgrade($Target, $Current, $Session, $Found) {
 
 # ----------------- Run alone -----------------
 
+# The log of this run, in C:\ProgramData\MOSE\<tool>: its transcript, opened in Notepad when it ends, unless -Silent
+# (or nobody is at this computer: a remote session, a scheduled task).
+function Start-ToolLog([string]$Name) {
+    $folder = Join-Path $env:ProgramData "MOSE\$Name"
+    $path = Join-Path $folder "$($Name)_$(Get-Date -Format 'yyyyMMdd_HHmmss').log"
+    try { New-Item -ItemType Directory -Path $folder -Force | Out-Null; Start-Transcript -LiteralPath $path | Out-Null; return $path } catch { return '' }
+}
+function Stop-ToolLog([string]$Path) {
+    if (-not $Path) { return }
+    try { Stop-Transcript | Out-Null } catch { }
+    if ($Silent -or -not [Environment]::UserInteractive -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+    try { Start-Process -FilePath (Join-Path $env:windir 'notepad.exe') -ArgumentList "`"$Path`"" } catch { }
+}
+
 if ($MyInvocation.InvocationName -ne '.') {
-    $ErrorActionPreference = 'Stop'
-    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-    if (-not $isAdmin) { throw 'Run this script from an elevated PowerShell session (Run as Administrator).' }
-    $current = Get-WindowsVersionInfo
-    Write-Info "This computer: $($current.Caption), version $($current.Version) (build $($current.Build))"
-    if (-not $current.Client) {
-        Write-Info "$($current.Kind) gets no new version through Windows Update: nothing to check."
-        return
+    $toolLog = Start-ToolLog 'Test-UpgradeReadiness'
+    try {
+        $ErrorActionPreference = 'Stop'
+        $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        if (-not $isAdmin) { throw 'Run this script from an elevated PowerShell session (Run as Administrator).' }
+        $current = Get-WindowsVersionInfo
+        Write-Info "This computer: $($current.Caption), version $($current.Version) (build $($current.Build))"
+        if (-not $current.Client) {
+            Write-Info "$($current.Kind) gets no new version through Windows Update: nothing to check."
+            return
+        }
+        $target = if ($Version) {
+            [pscustomobject]@{ Product = $(if ($current.Product -eq 'Windows 10' -and $Version -le '22H2') { 'Windows 10' } elseif ((Get-ProductNumber $current.Product) -gt 11) { $current.Product } else { 'Windows 11' }); Version = $Version.ToUpperInvariant() }
+        }
+        else { Get-NextWindowsVersion $current }
+        if (-not $target) {
+            Write-Ok "This computer has the newest version this script knows ($($current.Product) $($current.Version))."
+            return
+        }
+        Write-Info "$($target.Product) $($target.Version): $(Get-UpgradeReadiness $target.Version)"
+        Invoke-UpgradeDoctor -Version $target.Version -Product $target.Product -Silent:$Silent
+        Write-Info "$($target.Product) $($target.Version) now: $(Get-UpgradeReadiness $target.Version)"
     }
-    $target = if ($Version) {
-        [pscustomobject]@{ Product = $(if ($current.Product -eq 'Windows 10' -and $Version -le '22H2') { 'Windows 10' } elseif ((Get-ProductNumber $current.Product) -gt 11) { $current.Product } else { 'Windows 11' }); Version = $Version.ToUpperInvariant() }
+    catch {
+        # Said in the log before it closes, then as before.
+        Write-Host "[!] $($_.Exception.Message)" -ForegroundColor Yellow
+        throw
     }
-    else { Get-NextWindowsVersion $current }
-    if (-not $target) {
-        Write-Ok "This computer has the newest version this script knows ($($current.Product) $($current.Version))."
-        return
+    finally {
+        Stop-ToolLog $toolLog
     }
-    Write-Info "$($target.Product) $($target.Version): $(Get-UpgradeReadiness $target.Version)"
-    Invoke-UpgradeDoctor -Version $target.Version -Product $target.Product -Silent:$Silent
-    Write-Info "$($target.Product) $($target.Version) now: $(Get-UpgradeReadiness $target.Version)"
 }

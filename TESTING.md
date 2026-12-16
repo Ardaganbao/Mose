@@ -95,6 +95,13 @@ What no test on one computer can show. Tick each item, note what went wrong in t
 - [ ] An application running during its update (e.g. Notepad++): said, the others updated, exit code 1.
 - [ ] A server without winget, with `-Silent`: winget installed first, then the updates.
 - [ ] From the Script Manager: **Update-WingetApps.ps1** downloaded the first time, `-Id` typed in its options window.
+- [ ] The first real run (2026-12-16, a server): Teams updated, Chrome refused by winget (its installer changed before winget's catalog: 0x8A150011), Windows Terminal failed on a dependency (Microsoft.UI.Xaml, 0x8A150110). Since: these said in plain words with winget's own line, "restart the application" said. To check again on the next run.
+
+## The tools' logs in Notepad
+
+Each tool opens its log in Notepad when it ends, unless `-Silent` or nobody is at the computer. Tested on 2026-12-16 with Notepad stood in (26 checks): `Clean-WU-Backup.ps1`, `Test-UpgradeReadiness.ps1` and `Repair-Windows.ps1` (stopped at once, not run as administrator: their log written, says why, opened; with `-Silent` not opened), `Update-WingetApps.ps1 -AnalyzeOnly` with the real winget, and the code of the eleven tools read for it.
+
+- [ ] A tool run from the Script Manager without **Silent tools**: Notepad opens with its log when its window closes; with **Silent tools**, it doesn't.
 
 ## Script Manager
 
@@ -115,7 +122,8 @@ Also tested on 2026-12-15 (52 checks with the other options window checks, 14 of
 
 `Start.ps1 -AutoClean` was tested on 2026-12-15 in a folder laid out as an install (every file of `updater.config.json`, the settings, a token, caches, results and files that are not MOSE's), with the temporary folder and ProgramData redirected (22 checks): `-Gui` waiting for a script the Script Manager started, then only `Start.ps1`, the results and the other files left; the temporary files of a stopped run and a kept Veeam ISO deleted, the Veeam logs kept; a report written by the run kept; a failing run cleaned too; nothing deleted without `-AutoClean` or in a git clone; `-UpdateOnly` refused. The one-liner's parameters were forwarded to the installed `Start.ps1` (its real `param()`): none (the Script Manager), report options, a `[bool]` `$false`, a credential and a list, and its parameters file deleted. The search of Windows Update searched again after 0x80244010 was tested with a stand-in searcher (8 checks: again until it succeeds, at most 10 times, not for another error or a download). What only a real run shows:
 
-- [ ] The one-liner with `-DebugLog -AutoClean` on a client's server: the report and its debug log left with `Start.ps1`, and the next `.\Start.ps1` runs the report without asking for the configuration again.
+- [ ] The one-liner with `-DebugLog -AutoClean` on a client's server: only the report and its debug log left (`Start.ps1` deleted too), and the one-liner run again later runs the report without asking for the configuration again.
+- [ ] As administrator, a `-AutoClean` run whose window is closed halfway: the task "MOSE AutoClean ..." in the Task Scheduler (at startup, the system), and after a restart the folder cleaned, the task and its script in `C:\ProgramData\MOSE\AutoClean` gone. Tested on 2026-12-16 without administrator, its RunOnce entry really written (16 checks: a crash leaves it planned, its script outside the folder cleans and deletes itself, a run that ends cancels it, `Start.ps1` deleted, a folder with nothing left removed, a run without `-AutoClean` cancels it, one started by the `-AutoClean` session doesn't, nothing in a git clone).
 - [ ] The one-liner on the server whose security software refused it ("Access is denied", 2026-12-15): `Start.ps1` now started as a file with `-ParameterFile`, or else in the one-liner's PowerShell (tested with a PowerShell that can't be started: 23 checks with the clean-up ones).
 - [ ] `Force-Online-WU.ps1` after a reset on a computer that got 0x80244010: it searches again by itself and finds the updates.
 - [ ] A download that gets nothing (a server whose firewall stops the download servers): after 5 minutes, the cause named (a server not reachable, the proxy or a disabled service), and no "No active Delivery Optimization download or upload jobs" lines. Tested on 2026-12-15 on one computer (the servers reached) and with a proxy, a WSUS server and a disabled service stood in (9 checks).

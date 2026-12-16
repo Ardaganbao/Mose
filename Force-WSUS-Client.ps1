@@ -183,6 +183,12 @@ if (-not (Test-Path $logRoot)) { New-Item -ItemType Directory -Path $logRoot | O
 $logFile = Join-Path $logRoot ("WSUS-Force_{0:yyyyMMdd_HHmmss}.log" -f (Get-Date))
 Start-Transcript -Path $logFile | Out-Null
 
+# Not -Silent, and someone at this computer: the log of this run opens in Notepad when it ends.
+function Open-ToolLog([string]$Path) {
+    if ($Silent -or -not [Environment]::UserInteractive -or -not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+    try { Start-Process -FilePath (Join-Path $env:windir 'notepad.exe') -ArgumentList "`"$Path`"" } catch { }
+}
+
 try {
     # Target version of Windows (asked first, before the long steps)
     Write-Stage "Windows version"
@@ -455,4 +461,5 @@ catch {
 }
 finally {
     Stop-Transcript | Out-Null
+    Open-ToolLog $logFile
 }

@@ -190,7 +190,9 @@ $script:WingetResults = @{
     '0x8A15003A' = @('Failed', 'blocked by a Group Policy')
     '0x8A15001B' = @('Failed', 'the Microsoft Store is blocked by a policy')
     '0x8A15001C' = @('Failed', 'this Microsoft Store application is blocked by a policy')
-    '0x8A150011' = @('Failed', "the installer does not match its manifest's hash (it changed since): try again later")
+    '0x8A150011' = @('Failed', "its publisher changed the installer since winget's catalog was updated, and winget does not let an administrator install it then: try again later (usually within a day), or let the application update itself")
+    '0x8A150110' = @('Failed', 'a package it needs (a dependency) could not be installed')
+    '0x8A150006' = @('Failed', 'its installer failed')
     '0x8A150105' = @('Failed', 'the disk is full')
     '0x8A150107' = @('Failed', 'no network')
     '0x8A150008' = @('Failed', 'its download failed')
@@ -283,10 +285,19 @@ function Update-WingetApps {
         $hex = '0x{0:X8}' -f $run.ExitCode
         $known = if ($run.ExitCode -eq 0) { @('Updated', 'updated') } elseif ($script:WingetResults.ContainsKey($hex)) { $script:WingetResults[$hex] } else { $null }
         if (-not $known) {
-            $last = @($run.Lines | Where-Object { Test-WingetLine $_ }) | Select-Object -Last 1
-            $known = @('Failed', "winget ended with $hex$(if ($last) { ": $last" })")
+            $known = @('Failed', "winget ended with $hex")
         }
-        $result = [pscustomobject]@{ Package = $package; Outcome = $known[0]; Text = $known[1]; Code = $hex }
+        $text = $known[1]
+        # Updated, but the application runs the old version until it starts again (Teams).
+        if ($known[0] -eq 'Updated' -and @($run.Lines | Where-Object { $_ -match 'Restart the application' }).Count) {
+            $text = 'updated; restart the application to finish'
+        }
+        # A failure: with what winget said about it (the installer's own error code...).
+        if ($known[0] -eq 'Failed') {
+            $said = @($run.Lines | Where-Object { (Test-WingetLine $_) -and $_ -match 'fail|error|cannot|denied|mismatch|not match|not found' }) | Select-Object -Last 1
+            if ($said) { $text = "$text (winget: $($said.Trim()))" }
+        }
+        $result = [pscustomobject]@{ Package = $package; Outcome = $known[0]; Text = $text; Code = $hex }
         $results += $result
         switch ($result.Outcome) {
             'Failed' { Write-Warn "$($package.Name): $($result.Text) ($hex)." }
@@ -308,13 +319,20 @@ function Update-WingetApps {
     return 0
 }
 
+# Not -Silent, and someone at this computer: the log of this run opens in Notepad when it ends.
+function Open-ToolLog([string]$Path) {
+    if ($Silent -or -not [Environment]::UserInteractive -or -not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+    try { Start-Process -FilePath (Join-Path $env:windir 'notepad.exe') -ArgumentList "`"$Path`"" } catch { }
+}
+
 if ($MyInvocation.InvocationName -ne '.') {
     $ErrorActionPreference = 'Stop'
     $logs = Join-Path $env:ProgramData 'MOSE\Winget-Updates'
+    $logFile = Join-Path $logs "Update-WingetApps_$(Get-Date -Format 'yyyyMMdd_HHmmss').log"
     $transcript = $false
     try {
         New-Item -ItemType Directory -Path $logs -Force | Out-Null
-        Start-Transcript -LiteralPath (Join-Path $logs "Update-WingetApps_$(Get-Date -Format 'yyyyMMdd_HHmmss').log") | Out-Null
+        Start-Transcript -LiteralPath $logFile | Out-Null
         $transcript = $true
     }
     catch { }
@@ -329,5 +347,6 @@ if ($MyInvocation.InvocationName -ne '.') {
     finally {
         if ($transcript) { try { Stop-Transcript | Out-Null } catch { } }
     }
+    if ($transcript) { Open-ToolLog $logFile }
     exit $exitCode
 }

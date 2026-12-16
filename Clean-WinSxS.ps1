@@ -144,80 +144,105 @@ function Get-CleanupRecommendation([string[]]$Lines) {
 
 # ----------------- Run -----------------
 
-if ($MyInvocation.InvocationName -ne '.') {
-    $ErrorActionPreference = 'Stop'
-    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-    if (-not $isAdmin) { throw 'Run this script from an elevated PowerShell session (Run as Administrator).' }
-    # From a 32-bit PowerShell, System32 is the 32-bit one, whose DISM does not service this Windows.
-    $system = if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { 'Sysnative' } else { 'System32' }
-    $dism = Join-Path $env:windir "$system\dism.exe"
-    # DISM writes in the code page of the console it shares with this one.
-    $encoding = [Console]::OutputEncoding
-    $freeBefore = Get-FreeSpace
+# The log of this run, in C:\ProgramData\MOSE\<tool>: its transcript, opened in Notepad when it ends, unless -Silent
+# (or nobody is at this computer: a remote session, a scheduled task).
+function Start-ToolLog([string]$Name) {
+    $folder = Join-Path $env:ProgramData "MOSE\$Name"
+    $path = Join-Path $folder "$($Name)_$(Get-Date -Format 'yyyyMMdd_HHmmss').log"
+    try { New-Item -ItemType Directory -Path $folder -Force | Out-Null; Start-Transcript -LiteralPath $path | Out-Null; return $path } catch { return '' }
+}
+function Stop-ToolLog([string]$Path) {
+    if (-not $Path) { return }
+    try { Stop-Transcript | Out-Null } catch { }
+    if ($Silent -or -not [Environment]::UserInteractive -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+    try { Start-Process -FilePath (Join-Path $env:windir 'notepad.exe') -ArgumentList "`"$Path`"" } catch { }
+}
 
-    if (Test-PendingRestart) {
-        Write-Warn 'Windows waits for a restart to finish installing updates: DISM does not clean the store before it. Restart first.'
-        if (-not $AnalyzeOnly -and -not $Force -and -not $Silent) {
-            $answer = "$(Read-Host -Prompt 'Go on anyway? [y/N]')".Trim()
+if ($MyInvocation.InvocationName -ne '.') {
+    $toolLog = Start-ToolLog 'Clean-WinSxS'
+    try {
+        $ErrorActionPreference = 'Stop'
+        $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        if (-not $isAdmin) { throw 'Run this script from an elevated PowerShell session (Run as Administrator).' }
+        # From a 32-bit PowerShell, System32 is the 32-bit one, whose DISM does not service this Windows.
+        $system = if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { 'Sysnative' } else { 'System32' }
+        $dism = Join-Path $env:windir "$system\dism.exe"
+        # DISM writes in the code page of the console it shares with this one.
+        $encoding = [Console]::OutputEncoding
+        $freeBefore = Get-FreeSpace
+
+        if (Test-PendingRestart) {
+            Write-Warn 'Windows waits for a restart to finish installing updates: DISM does not clean the store before it. Restart first.'
+            if (-not $AnalyzeOnly -and -not $Force -and -not $Silent) {
+                $answer = "$(Read-Host -Prompt 'Go on anyway? [y/N]')".Trim()
+                if ($answer -notmatch '^(y|yes|o|oui)$') {
+                    Write-Info 'Nothing was done.'
+                    exit 0
+                }
+            }
+        }
+
+        Write-Stage "Step 1 of 2: analyzing the component store (DISM /AnalyzeComponentStore, often 1 to 5 minutes)"
+        $start = Get-Date
+        $analysis = Invoke-ToolWithProgress -FilePath $dism -Arguments '/Online /Cleanup-Image /AnalyzeComponentStore /NoRestart' -Activity 'DISM: analyzing the component store' -Encoding $encoding
+        if ($analysis.ExitCode -notin 0, 3010) {
+            Write-Warn "DISM could not analyze the component store (code 0x$('{0:X8}' -f $analysis.ExitCode)): $(Get-DismErrorText $analysis.ExitCode)"
+            exit 1
+        }
+        if ($analysis.ExitCode -eq 3010) {
+            Write-Warn 'DISM says Windows must restart to finish installing updates: restart before cleaning, or the cleanup may fail or free little.'
+        }
+        Write-Info "Analyzed in $(Format-Elapsed $start). The size Explorer shows for WinSxS counts the files shared with Windows twice: the real size is above."
+        $recommended = Get-CleanupRecommendation $analysis.Lines
+        if ($AnalyzeOnly) {
+            Write-Info 'Nothing was cleaned (-AnalyzeOnly).'
+            exit 0
+        }
+        if ($Silent) {
+            if ($recommended -eq $false) {
+                Write-Ok 'DISM does not recommend a cleanup: nothing was cleaned (-Silent).'
+                exit 0
+            }
+            if ($recommended) { Write-Info 'DISM recommends a cleanup: it starts without a question (-Silent).' }
+            else { Write-Info "DISM's recommendation could not be read: the cleanup starts without a question (-Silent)." }
+        }
+        elseif ($recommended -eq $false) {
+            Write-Info 'DISM does not recommend a cleanup: it would free little.'
+        }
+
+        Write-Stage "Step 2 of 2: cleaning the component store (DISM /StartComponentCleanup$(if (-not $KeepUninstall) { ' /ResetBase' }))"
+        if ($KeepUninstall) {
+            Write-Info 'DISM removes the versions that newer updates replaced. The installed updates can still be uninstalled.'
+        }
+        else {
+            Write-Warn 'DISM removes the versions that newer updates replaced, and makes the versions installed now the base (/ResetBase): the updates installed so far can then NO LONGER BE UNINSTALLED. This cannot be undone.'
+        }
+        if (-not $Force -and -not $Silent) {
+            $answer = "$(Read-Host -Prompt 'Clean the component store now (10 to 60 minutes)? [y/N]')".Trim()
             if ($answer -notmatch '^(y|yes|o|oui)$') {
-                Write-Info 'Nothing was done.'
+                Write-Info 'Nothing was cleaned.'
                 exit 0
             }
         }
-    }
-
-    Write-Stage "Step 1 of 2: analyzing the component store (DISM /AnalyzeComponentStore, often 1 to 5 minutes)"
-    $start = Get-Date
-    $analysis = Invoke-ToolWithProgress -FilePath $dism -Arguments '/Online /Cleanup-Image /AnalyzeComponentStore /NoRestart' -Activity 'DISM: analyzing the component store' -Encoding $encoding
-    if ($analysis.ExitCode -notin 0, 3010) {
-        Write-Warn "DISM could not analyze the component store (code 0x$('{0:X8}' -f $analysis.ExitCode)): $(Get-DismErrorText $analysis.ExitCode)"
-        exit 1
-    }
-    if ($analysis.ExitCode -eq 3010) {
-        Write-Warn 'DISM says Windows must restart to finish installing updates: restart before cleaning, or the cleanup may fail or free little.'
-    }
-    Write-Info "Analyzed in $(Format-Elapsed $start). The size Explorer shows for WinSxS counts the files shared with Windows twice: the real size is above."
-    $recommended = Get-CleanupRecommendation $analysis.Lines
-    if ($AnalyzeOnly) {
-        Write-Info 'Nothing was cleaned (-AnalyzeOnly).'
+        Write-Info 'It can stay a long time at the same percentage (often 10% or 20%): DISM is working, let it end.'
+        $start = Get-Date
+        $arguments = '/Online /Cleanup-Image /StartComponentCleanup' + $(if (-not $KeepUninstall) { ' /ResetBase' }) + ' /NoRestart'
+        $cleanup = Invoke-ToolWithProgress -FilePath $dism -Arguments $arguments -Activity 'DISM: cleaning the component store' -Encoding $encoding
+        $freed = (Get-FreeSpace) - $freeBefore
+        if ($cleanup.ExitCode -notin 0, 3010) {
+            Write-Warn "DISM could not clean the component store (code 0x$('{0:X8}' -f $cleanup.ExitCode)): $(Get-DismErrorText $cleanup.ExitCode)"
+            exit 1
+        }
+        Write-Ok "Component store cleaned in $(Format-Elapsed $start): $(Format-Size $freed) freed on $env:SystemDrive ($(Format-Size (Get-FreeSpace)) free now)."
+        if ($cleanup.ExitCode -eq 3010) { Write-Warn 'Restart the computer to finish the cleanup.' }
         exit 0
     }
-    if ($Silent) {
-        if ($recommended -eq $false) {
-            Write-Ok 'DISM does not recommend a cleanup: nothing was cleaned (-Silent).'
-            exit 0
-        }
-        if ($recommended) { Write-Info 'DISM recommends a cleanup: it starts without a question (-Silent).' }
-        else { Write-Info "DISM's recommendation could not be read: the cleanup starts without a question (-Silent)." }
+    catch {
+        # Said in the log before it closes, then as before.
+        Write-Host "[!] $($_.Exception.Message)" -ForegroundColor Yellow
+        throw
     }
-    elseif ($recommended -eq $false) {
-        Write-Info 'DISM does not recommend a cleanup: it would free little.'
+    finally {
+        Stop-ToolLog $toolLog
     }
-
-    Write-Stage "Step 2 of 2: cleaning the component store (DISM /StartComponentCleanup$(if (-not $KeepUninstall) { ' /ResetBase' }))"
-    if ($KeepUninstall) {
-        Write-Info 'DISM removes the versions that newer updates replaced. The installed updates can still be uninstalled.'
-    }
-    else {
-        Write-Warn 'DISM removes the versions that newer updates replaced, and makes the versions installed now the base (/ResetBase): the updates installed so far can then NO LONGER BE UNINSTALLED. This cannot be undone.'
-    }
-    if (-not $Force -and -not $Silent) {
-        $answer = "$(Read-Host -Prompt 'Clean the component store now (10 to 60 minutes)? [y/N]')".Trim()
-        if ($answer -notmatch '^(y|yes|o|oui)$') {
-            Write-Info 'Nothing was cleaned.'
-            exit 0
-        }
-    }
-    Write-Info 'It can stay a long time at the same percentage (often 10% or 20%): DISM is working, let it end.'
-    $start = Get-Date
-    $arguments = '/Online /Cleanup-Image /StartComponentCleanup' + $(if (-not $KeepUninstall) { ' /ResetBase' }) + ' /NoRestart'
-    $cleanup = Invoke-ToolWithProgress -FilePath $dism -Arguments $arguments -Activity 'DISM: cleaning the component store' -Encoding $encoding
-    $freed = (Get-FreeSpace) - $freeBefore
-    if ($cleanup.ExitCode -notin 0, 3010) {
-        Write-Warn "DISM could not clean the component store (code 0x$('{0:X8}' -f $cleanup.ExitCode)): $(Get-DismErrorText $cleanup.ExitCode)"
-        exit 1
-    }
-    Write-Ok "Component store cleaned in $(Format-Elapsed $start): $(Format-Size $freed) freed on $env:SystemDrive ($(Format-Size (Get-FreeSpace)) free now)."
-    if ($cleanup.ExitCode -eq 3010) { Write-Warn 'Restart the computer to finish the cleanup.' }
-    exit 0
 }

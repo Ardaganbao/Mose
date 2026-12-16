@@ -710,6 +710,11 @@ function Invoke-VeeamAvExclusions([string]$LogFolder) {
 
 # ----------------- Run -----------------
 
+# Not -Silent, and someone at this computer: the log of this run opens in Notepad when it ends.
+function Open-ToolLog([string]$Path) {
+    if ($Silent -or -not [Environment]::UserInteractive -or -not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+    try { Start-Process -FilePath (Join-Path $env:windir 'notepad.exe') -ArgumentList "`"$Path`"" } catch { }
+}
 if ($MyInvocation.InvocationName -ne '.') {
     $ErrorActionPreference = 'Stop'
     $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -717,7 +722,8 @@ if ($MyInvocation.InvocationName -ne '.') {
     $logs = Join-Path $env:ProgramData 'MOSE\Veeam-AvExclusions'
     New-Item -ItemType Directory -Path $logs -Force | Out-Null
     $transcript = $false
-    try { Start-Transcript -LiteralPath (Join-Path $logs "Set-VeeamAvExclusions_$(Get-Date -Format 'yyyyMMdd_HHmmss').log") | Out-Null; $transcript = $true } catch { }
+    $logFile = Join-Path $logs "Set-VeeamAvExclusions_$(Get-Date -Format 'yyyyMMdd_HHmmss').log"
+    try { Start-Transcript -LiteralPath $logFile | Out-Null; $transcript = $true } catch { }
     $exitCode = 1
     try {
         $exitCode = @(Invoke-VeeamAvExclusions -LogFolder $logs)[-1]
@@ -729,5 +735,6 @@ if ($MyInvocation.InvocationName -ne '.') {
     finally {
         if ($transcript) { try { Stop-Transcript | Out-Null } catch { } }
     }
+    if ($transcript) { Open-ToolLog $logFile }
     exit $exitCode
 }
