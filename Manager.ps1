@@ -1,5 +1,8 @@
 [CmdletBinding()]
-param()
+param(
+    # Ticks Debug log: the reports started here also write their debug log (Start.ps1 -Gui -DebugLog).
+    [switch]$DebugLog
+)
 
 Set-StrictMode -Version Latest
 
@@ -835,7 +838,13 @@ function Start-ScriptItem {
         return
     }
 
-    Add-Job -Label $Item.Text -Path $path -Arguments $arguments -Item $Item
+    # A report started while Debug log is ticked writes its debug log too, when it takes -DebugLog (Report.ps1).
+    $label = $Item.Text
+    if ($debugBox.Checked -and $arguments -notmatch '(^|\s)-DebugLog\b' -and @((Get-ToolOptions $path).Options | Where-Object { $_.Name -eq "DebugLog" }).Count -gt 0) {
+        $arguments = "$arguments -DebugLog".Trim()
+        $label = "$label -DebugLog"
+    }
+    Add-Job -Label $label -Path $path -Arguments $arguments -Item $Item
 }
 
 Add-Button "Run selected" {
@@ -860,6 +869,16 @@ $silentBox.Margin = New-Object System.Windows.Forms.Padding(8, 7, 8, 3)
 $buttons.Controls.Add($silentBox)
 $tips = New-Object System.Windows.Forms.ToolTip
 $tips.SetToolTip($silentBox, "Tools started while this is ticked have -Silent ticked in their options window: they ask nothing, they check and fix what they can.")
+
+# Ticked: a report started here (Run selected, Run all turned on, a double-click) also writes its debug log, where
+# each failed server stopped with the call stack (Report.ps1 -DebugLog). Ticked by Start.ps1 -Gui -DebugLog.
+$debugBox = New-Object System.Windows.Forms.CheckBox
+$debugBox.Text = "Debug log (reports)"
+$debugBox.AutoSize = $true
+$debugBox.Checked = [bool]$DebugLog
+$debugBox.Margin = New-Object System.Windows.Forms.Padding(8, 7, 8, 3)
+$buttons.Controls.Add($debugBox)
+$tips.SetToolTip($debugBox, "Reports started while this is ticked also write a debug log next to the scripts: where each failed server stopped, with the call stack (-DebugLog).")
 
 # Opens in its own window, like the reports, to ask for the servers and credentials.
 Add-Button "Configure client" {

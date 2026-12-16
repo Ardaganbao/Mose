@@ -289,12 +289,13 @@ if ($OutRTF -and ($Gui -or $Keeper -or $Skills -or $Audit -or $ForceOnlineWU -or
     $with = @('Gui', 'Keeper', 'Skills', 'Audit', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'InstallWinget', 'UpdateVeeam', 'VeeamAvExclusions', 'CommvaultAvExclusions', 'UpdateApps', 'UpdateOnly', 'Configure' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" }) -join ', '
     throw "-OutRTF goes with the report (alone, or with -DryRun, -DebugLog, -Only, -Choose or -MultiClientMode), not with $with."
 }
-# -Gui opens a window: the Script Manager, or with -Keeper or -Audit their own. With another run, one of the two was
-# left out without a word (-DebugLog -Gui ran the report, no window): said instead, before anything is downloaded.
+# -Gui opens a window: the Script Manager, or with -Keeper or -Audit their own. -DebugLog goes with it: Debug log is
+# then ticked in the Script Manager, for the reports started there. With another run, one of the two would be left
+# out without a word: said instead, before anything is downloaded.
 if ($Gui -and -not ($Keeper -or $Audit)) {
-    $with = @('Configure', 'DryRun', 'DebugLog', 'Only', 'Choose', 'Skills', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'InstallWinget', 'UpdateVeeam', 'VeeamAvExclusions', 'CommvaultAvExclusions', 'UpdateApps', 'UpdateOnly' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" })
+    $with = @('Configure', 'DryRun', 'Only', 'Choose', 'Skills', 'ForceOnlineWU', 'ForceWSUSWU', 'CleanWUBackup', 'RepairWindows', 'CleanWinSxS', 'InstallWinget', 'UpdateVeeam', 'VeeamAvExclusions', 'CommvaultAvExclusions', 'UpdateApps', 'UpdateOnly' | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" })
     if ($with.Count -gt 0) {
-        throw "-Gui and $($with -join ', ') don't go together: -Gui only opens the Script Manager (Report with debug log, Sample report, Configure client and the tools are there), the other runs without it. Give one of them; -AutoClean goes with either."
+        throw "-Gui and $($with -join ', ') don't go together: -Gui only opens the Script Manager (Sample report, Configure client and the tools are there), the other runs without it. Give one of them; -AutoClean and -DebugLog (Debug log ticked in the Script Manager) go with -Gui."
     }
 }
 
@@ -1153,6 +1154,19 @@ try {
         $reportParameters.OutRTF = $true
     }
 
+    # The Script Manager; with -DebugLog, its Debug log ticked: the reports started there write their debug log.
+    if ($Gui) {
+        $managerPath = Join-Path $PSScriptRoot "Manager.ps1"
+        $manager = Get-Command -Name $managerPath -ErrorAction SilentlyContinue
+        if ($DebugLog -and $manager -and $manager.Parameters.ContainsKey('DebugLog')) {
+            & $managerPath -DebugLog
+        }
+        else {
+            & $managerPath
+        }
+        return
+    }
+
     if ($DryRun) {
         & (Join-Path $PSScriptRoot "Report.ps1") -DryRun @reportParameters | Out-Null
         return
@@ -1160,11 +1174,6 @@ try {
 
     if ($DebugLog) {
         & (Join-Path $PSScriptRoot "Report.ps1") -DebugLog @reportParameters | Out-Null
-        return
-    }
-
-    if ($Gui) {
-        & (Join-Path $PSScriptRoot "Manager.ps1")
         return
     }
 
